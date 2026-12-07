@@ -623,3 +623,52 @@ Both Intel and OWL need rebuilding; expect 15 Linux and 9 OWL tests.
 The new standalone selection/regulatory policy fixture passed C/C++
 Release and ASan/UBSan locally. Full builds, passive scanning and
 over-air behavior remain to be verified on the operator's AX210.
+
+### P3c3a: peer-specific timing and rendezvous
+
+At 9bd962e the operator passed all 15 Linux and 9 OWL tests. Channel 6
+received six live AirDrop PTR packets, but the old schedule diagnostic
+reported zero overlaps for all 34 multicast submissions. Channel 44
+received no AWDL actions. Channel 149 parsed 663 actions and reported
+34 overlaps, but dropped 27 data frames for missing peers (22 mDNS).
+No remote HTTPS request arrived. All three sessions restored iwlwifi;
+channel 149 also logged a bus-master-stop timeout before successful
+final FLR. Do not interpret queue completions as delivery.
+
+Pinned OWL initializes peer.sync_offset to zero and does not update it
+in RX. Its multicast scheduler selects local EAW 0 and 10, even when
+a remote peer listens on a different channel at those slots. The old
+overlap counts therefore are estimates, not reliable peer timing.
+
+Extended discovery now decodes each accepted action frame's sync and
+channel sequence TLVs, records independent peer phase with a bounded
+32-entry, two-second cache, and schedules only in currently valid
+peers' advertised channel windows. It supports the pinned 16-TU/4-AW
+timing format and uses guard intervals; host receipt time is an
+approximation, not RF timestamp calibration. MIFs are aligned when
+possible, with bounded periodic fallback for bootstrap. For this
+fixed-channel experiment only, link-local UDP/5353 multicast may use
+a peer's non-common availability window (such as ch6 slot 8); other
+multicast retains EAW 0/10. This is not a full multichannel AWDL
+implementation. Old action/echo/browse modes keep the original timing.
+Unknown-source mDNS may be held in the existing eight-slot/two-second
+queue during extended discovery, but it cannot enter TAP unless the
+matching source becomes a fresh, valid OWL peer. Non-mDNS unknown
+traffic is still dropped.
+
+The passive scans on 44/149 caused firmware to report US. A learned
+country is not proof of local regulatory authorization. Do not use
+that result to transmit where US is not the actual operating country.
+The launcher now requires explicit --reg-country for 5 GHz and refuses
+AWDL TX unless the firmware domain agrees with it as well as VALID
+and ACTIVE flags. It never forces the country. The operator must
+also comply with the applicable local rules.
+
+Rebuild the Intel and OWL components (15 and 10 tests expected) and
+repeat discovery on channel 6 with --bt-coex 1 and --ble-beacon.
+Look for independent peer clock samples, aligned MIFs, multicast
+overlaps, remote AirDrop queries and HTTPS Discover. Some MLD traffic
+may expire if no peer is available in the common multicast slots.
+The independent clock fixture passed C/C++ Release and ASan/UBSan.
+The expanded deferred mDNS fixture passed C Release and ASan/UBSan.
+Full integrated build and RF timing are unverified locally.

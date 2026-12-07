@@ -2,6 +2,7 @@
 #pragma once
 #include "awdl_ipv6.h"
 #include "awdl_session.h"
+#include "awdl_peer_clock.h"
 #include "ipv6_probe_diag.h"
 #include "pending_mdns.h"
 #include "awdl_link_wire.h"
@@ -22,6 +23,8 @@ struct data_probe {
   int fd;
   struct data_entry q[DATA_QUEUE];
   struct mdns_pending pending;
+  struct neko_clock_table clocks;
+  int timed;
   unsigned host_tx,tx,rx,invalid,expired,rx_unknown,tx_limit;
   unsigned missing,unvalidated,wrong_source,peak_valid;
   unsigned multicast_overlap,multicast_no_overlap;
@@ -35,7 +38,8 @@ static inline int hex_digit(char c) {
 /* 0 = normal action-only mode; 1 = validated TAP; -1 = invalid setup. */
 static inline int data_probe_init(struct data_probe *d,struct ether_addr *self) {
   memset(d,0,sizeof(*d)); d->fd=-1;
-  d->tx_limit=neko_limits(neko_long_discovery()).data_limit;
+  d->timed=neko_long_discovery();
+  d->tx_limit=neko_limits(d->timed).data_limit;
   const char *fd=getenv("NEKO_TAP_FD"),*mac=getenv("NEKO_TAP_MAC");
   if (!fd && !mac) return 0;
   if (!fd || !mac || strlen(mac)!=12) return -1;
@@ -91,12 +95,11 @@ static inline int data_rx(struct data_probe *d,struct awdl_state *s,const uint8_
   const int status=data_peer_state(&ctx,eth+6);
   if (status<=0) {
     if (status<0) ++d->missing;
-    else {
-      ++d->unvalidated;
-      // An incomplete peer can finish its MIF while mDNS is in flight.
-      // Do not deliver any frame until it becomes currently valid.
-      if(mdns_pending_hold(&d->pending,eth,len,d->local_ip,ctx.now)) return 0;
-    }
+    else ++d->unvalidated;
+    // Extended discovery may see mDNS before the matching action frame.
+    // Never deliver it until the same source becomes a fresh, valid peer.
+    if ((status==0 || d->timed) &&
+        mdns_pending_hold(&d->pending,eth,len,d->local_ip,ctx.now,status==0)) return 0;
     neko_ip_count(d->drop_kind,eth,len);
     ++d->rx_unknown; return 0;
   }
@@ -133,9 +136,28 @@ static inline unsigned current_valid_peers(struct awdl_state *s) {
   awdl_peers_it_free(it);
   return count;
 }
-/* Observe the actual peer schedules without assuming local multicast TX
- * success means a peer was listening. No transmission-policy relaxation. */
-static inline int peer_overlap(struct awdl_state *s,uint64_t now) {
+static inline int peer_fresh(const struct awdl_state *s,const struct awdl_peer *peer,uint64_t now) {
+  return peer && peer->is_valid && now>=peer->last_update && now-peer->last_update<s->peers.timeout;
+}
+/* Independent peer phase, keyed by the actual transmitter. The old OWL
+ * offset field is never populated in the pinned RX implementation. */
+static inline int peer_window(struct data_probe *d,struct awdl_state *s,uint64_t now,
+                              unsigned guard,int common_only,int *available) {
+  int found=0;
+  const unsigned ch=awdl_chan_num(s->channel.current,s->channel.enc);
+  struct awdl_peer *peer=NULL;
+  awdl_peers_it_t it=awdl_peers_it_new(s->peers.peers);
+  if(available) *available=0;
+  while(awdl_peers_it_next(it,&peer)==PEERS_OK) {
+    if(!peer_fresh(s,peer,now)) continue;
+    const struct neko_peer_clock *c=neko_clock_find(&d->clocks,peer->addr.ether_addr_octet,now);
+    if(!c) continue;
+    if(available) *available=1;
+    if(neko_clock_window(c,now,ch,guard,common_only)) {found=1;break;}
+  }
+  awdl_peers_it_free(it);return found;
+}
+static inline int legacy_peer_overlap(struct awdl_state *s,uint64_t now) {
   int found=0;
   struct awdl_peer *peer=NULL;
   awdl_peers_it_t it=awdl_peers_it_new(s->peers.peers);
@@ -158,11 +180,21 @@ static inline int data_send(struct data_probe *d,struct awdl_state *s,
     if (now>=e->expires) {e->len=0;++d->expired;continue;}
     struct ether_addr dst;memcpy(dst.ether_addr_octet,e->frame,6);
     if (e->frame[0]&1) {
-      if (!awdl_is_multicast_eaw(s,now) || awdl_can_send_in(s,now,AWDL_MULTICAST_GUARD_TU)!=0) continue;
+      if(d->timed) {
+        // A fixed-channel discovery experiment: DNS-SD can use any
+        // advertised peer availability window, including ch6 slot 8.
+        // Other multicast retains the common AWDL slots (0 and 10).
+        const int mdns=mdns_candidate(e->frame,e->len,d->local_ip);
+        if(!peer_window(d,s,now,AWDL_MULTICAST_GUARD_TU,!mdns,NULL)) continue;
+      } else if (!awdl_is_multicast_eaw(s,now) || awdl_can_send_in(s,now,AWDL_MULTICAST_GUARD_TU)!=0) continue;
     } else {
       struct awdl_peer *peer=NULL;
-      if (awdl_peer_get(s->peers.peers,&dst,&peer)!=PEERS_OK || !peer || !peer->is_valid ||
-          awdl_can_send_unicast_in(s,peer,now,AWDL_UNICAST_GUARD_TU)!=0) continue;
+      if (awdl_peer_get(s->peers.peers,&dst,&peer)!=PEERS_OK || !peer_fresh(s,peer,now)) continue;
+      if(d->timed) {
+        const unsigned ch=awdl_chan_num(s->channel.current,s->channel.enc);
+        const struct neko_peer_clock *c=neko_clock_find(&d->clocks,dst.ether_addr_octet,now);
+        if(!neko_clock_window(c,now,ch,8,0)) continue;
+      } else if(awdl_can_send_unicast_in(s,peer,now,AWDL_UNICAST_GUARD_TU)!=0) continue;
     }
     uint8_t frame[65535]={0};
     const int n=awdl_init_full_data_frame(frame,&s->self_address,&dst,e->frame+14,
@@ -173,7 +205,7 @@ static inline int data_send(struct data_probe *d,struct awdl_state *s,
     if (sent<0) return -1;
     if (!sent) return 0; /* retain queued Ethernet frame on socket backpressure */
     if (e->frame[0]&1) {
-      if(peer_overlap(s,now)) ++d->multicast_overlap;
+      if(d->timed || legacy_peer_overlap(s,now)) ++d->multicast_overlap;
       else ++d->multicast_no_overlap;
     }
     neko_ip_count(d->tx_kind,e->frame,e->len);

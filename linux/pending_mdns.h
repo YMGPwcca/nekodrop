@@ -5,10 +5,10 @@
 #include <string.h>
 #define MDNS_PENDING_SLOTS 8
 #define MDNS_PENDING_US 2000000u
-struct mdns_pending_entry { size_t len; uint64_t deadline; uint8_t frame[NEKO_ETH_MAX]; };
+struct mdns_pending_entry { size_t len; uint64_t deadline; int seen_peer; uint8_t frame[NEKO_ETH_MAX]; };
 struct mdns_pending {
   struct mdns_pending_entry slots[MDNS_PENDING_SLOTS];
-  unsigned held,released,expired,missing,full;
+  unsigned held,released,expired,missing,full,held_unknown;
 };
 /* This is applied only after the ordinary AWDL/Ethernet IPv6 policy.
  * Hold direct UDP/5353 to the link-local mDNS group or this session only. */
@@ -22,13 +22,14 @@ static inline int mdns_candidate(const uint8_t *f,size_t n,const uint8_t local[1
          ((size_t)u[4]<<8 | u[5])==n-54;
 }
 static inline int mdns_pending_hold(struct mdns_pending *q,const uint8_t *f,size_t n,
-                                    const uint8_t local[16],uint64_t now) {
+                                    const uint8_t local[16],uint64_t now,int known) {
   if(!mdns_candidate(f,n,local)) return 0;
   for(unsigned i=0;i<MDNS_PENDING_SLOTS;++i) {
     struct mdns_pending_entry *e=&q->slots[i];
     if(e->len && now>=e->deadline) {memset(e,0,sizeof(*e));++q->expired;}
     if(e->len) continue;
-    memcpy(e->frame,f,n);e->len=n;e->deadline=now+MDNS_PENDING_US;++q->held;return 1;
+    memcpy(e->frame,f,n);e->len=n;e->deadline=now+MDNS_PENDING_US;e->seen_peer=!!known;
+    ++q->held;if(!known) ++q->held_unknown;return 1;
   }
   ++q->full;return 0;
 }
@@ -41,7 +42,11 @@ static inline int mdns_pending_drain(struct mdns_pending *q,uint64_t now,
     if(!e->len) continue;
     if(now>=e->deadline) {++q->expired;memset(e,0,sizeof(*e));continue;}
     const int state=peer(ctx,e->frame+6);
-    if(state<0) {++q->missing;memset(e,0,sizeof(*e));continue;}
+    if(state<0) {
+      if(e->seen_peer) {++q->missing;memset(e,0,sizeof(*e));}
+      continue; /* Initially missing: wait for the matching action frame. */
+    }
+    e->seen_peer=1;
     if(!state) continue;
     const int rc=deliver(ctx,e->frame,e->len);
     if(rc<0) return -1;

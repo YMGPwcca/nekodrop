@@ -63,6 +63,10 @@ static int selftest(void) {
   uint8_t tx[65535]={0},rx[65535]={0};
   int n=awdl_init_full_action_frame(tx,&a,&ia,AWDL_ACTION_MIF);
   int ok=n>49 && n<2314 && tx[2]==9 && tx[4]==4;
+  struct neko_peer_clock generated;
+  ok=ok && neko_clock_parse(tx+9,(size_t)n-9,clock_time_us(),&generated) &&
+      !memcmp(generated.mac,ma.ether_addr_octet,6);
+  if(ok) for(unsigned i=0;i<16;++i) if(generated.channel[i]!=6) ok=0;
   if (ok) {
     rx[2]=10;rx[4]=0x22;rx[9]=(uint8_t)-30;
     memcpy(rx+10,tx+9,(size_t)n-9);
@@ -173,6 +177,7 @@ int main(int argc,char **argv) {
   uint64_t last_send=0;
   int failed=0;
   unsigned schedule_samples=0,slot6=0,slot44=0,slot149=0,slot_other=0;
+  unsigned mif_aligned=0,mif_bootstrap=0;
   printf("OWL connected (unprivileged, channel %u); %us AWDL PSF/MIF exchange; RSSI threshold=%d dBm\n",(unsigned)ch,limits.seconds,(int)threshold);fflush(stdout);
   while (clock_time_us()-start<(uint64_t)limits.seconds*1000000) {
     struct neko_link_packet p;
@@ -183,8 +188,14 @@ int main(int argc,char **argv) {
       if (tap_mode && p.header.length>=11 &&
           (p.payload[10]==8 || p.payload[10]==0x88)) {
         if(data_rx(&dp,&s,p.payload,p.header.length)<0){failed=1;break;}
-      } else if (parse(&s,p.payload,p.header.length,&d)==RX_OK) ++parsed;
-      else ++rejected;
+      } else {
+        const uint64_t received=clock_time_us();
+        if (parse(&s,p.payload,p.header.length,&d)==RX_OK) {
+          ++parsed;
+          if(extended && p.header.length>=10)
+            neko_clock_record(&dp.clocks,p.payload+10,p.header.length-10,received);
+        } else ++rejected;
+      }
     }
     if (failed) break;
     uint64_t now=clock_time_us();
@@ -206,16 +217,22 @@ int main(int argc,char **argv) {
       }
       awdl_peers_it_free(it);
     }
-    if (now-last_send>=20000 && (now>=next_psf || now>=next_mif)) {
-      const int mif=now>=next_mif;
+    int clock_available=0;
+    const int mif_window=extended && peer_window(&dp,&s,now,8,0,&clock_available);
+    // Align due MIFs when timing is known, but keep bounded bootstrap
+    // advertisements to discover new peers and recover from stale timing.
+    const int mif=now>=next_mif && (!clock_available || mif_window || now-next_mif>=1050000);
+    if (now-last_send>=20000 && (now>=next_psf || mif)) {
       uint8_t frame[65535]={0};
       int n=awdl_init_full_action_frame(frame,&s,&ieee,mif?AWDL_ACTION_MIF:AWDL_ACTION_PSF);
       if (n<=0 || n>2313 || neko_link_send(fd,RADIO_LINK_TX,frame,(size_t)n)!=1) {
         failed=1;break;
       }
       last_send=now;++sent;
-      if (mif) next_mif=now+524288;
-      else next_psf=now+(uint64_t)s.psf_interval*1024;
+      if (mif) {
+        next_mif=now+524288;
+        if(mif_window) ++mif_aligned;else ++mif_bootstrap;
+      } else next_psf=now+(uint64_t)s.psf_interval*1024;
     }
     if(tap_mode && (data_drain_pending(&dp,&s,now)<0 || data_read(&dp,&s,now)<0 ||
        data_send(&dp,&s,&ieee,fd,now,&last_send)<0)){failed=1;break;}
@@ -237,6 +254,8 @@ int main(int argc,char **argv) {
     printf("P3c2 peer gate: missing=%u unvalidated=%u peak-valid=%u final-valid=%u host-source-mismatch=%u\n",
            dp.missing,dp.unvalidated,dp.peak_valid,current_valid_peers(&s),dp.wrong_source);
     neko_ip_print("host TX kinds",dp.host_kind);
+    printf("P3c3 independent peer clocks: samples=%u unsupported=%u MIF-aligned=%u MIF-bootstrap=%u\n",
+           dp.clocks.samples,dp.clocks.rejected,mif_aligned,mif_bootstrap);
     printf("P3c3 multicast TX schedule overlap: with-valid-peer=%u without-known-overlap=%u\n",
            dp.multicast_overlap,dp.multicast_no_overlap);
     neko_ip_print("AWDL TX kinds",dp.tx_kind);
@@ -244,8 +263,8 @@ int main(int argc,char **argv) {
     neko_ip_print("immediate peer-gate drop kinds",dp.drop_kind);
     unsigned remaining=0;
     for(unsigned i=0;i<MDNS_PENDING_SLOTS;++i) if(dp.pending.slots[i].len) ++remaining;
-    printf("P3c2 deferred mDNS: held=%u released=%u expired=%u peer-vanished=%u full=%u remaining=%u\n",
-           dp.pending.held,dp.pending.released,dp.pending.expired,dp.pending.missing,dp.pending.full,remaining);
+    printf("P3c2 deferred mDNS: held=%u initially-missing=%u released=%u expired=%u peer-vanished=%u full=%u remaining=%u\n",
+           dp.pending.held,dp.pending.held_unknown,dp.pending.released,dp.pending.expired,dp.pending.missing,dp.pending.full,remaining);
     neko_ip_print("TAP RX kinds",dp.tap_kind);
     if(dp.tx && dp.rx) puts("P3c2 bidirectional IPv6 data reached the TAP");
     else puts("P3c2 IPv6 data exchange not yet confirmed");

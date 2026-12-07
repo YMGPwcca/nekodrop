@@ -31,6 +31,13 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     error="5 GHz discovery is opt-in and requires extended discovery mode";return false;
   }
   const uint8_t ch=static_cast<uint8_t>(requested);
+  const char *country_env=std::getenv("NEKO_AWDL_REG_COUNTRY");
+  const std::string_view expected_country=country_env?country_env:"";
+  if(ch!=6 && (expected_country.size()!=2 || expected_country=="ZZ" ||
+      expected_country[0]<'A' || expected_country[0]>'Z' ||
+      expected_country[1]<'A' || expected_country[1]>'Z')) {
+    error="5 GHz requires the actual operating country's two-letter code";return false;
+  }
   int ready_fd=-1;
   if (extended) {
     const char *value=std::getenv("NEKO_READY_FD");
@@ -58,7 +65,8 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
            gp!=UINT32_MAX && (gp&IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
   };
   auto radio_ok=[&] {
-    return hardware_ok() && neko_channel_active(channel_flags(ch));
+    return hardware_ok() && neko_channel_active(channel_flags(ch)) &&
+           (ch==6 || current_country()==expected_country);
   };
   if (!hardware_ok() || _tx_stats.submitted || !neko_channel_valid(channel_flags(ch))) {
     error="AWDL requested channel is invalid or firmware unhealthy"; return false;
@@ -88,6 +96,9 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     }
     _log("P3c3 regulatory scan result: domain="+current_country()+
          " channel="+std::to_string(ch)+" flags="+std::to_string(channel_flags(ch)));
+  }
+  if(ch!=6 && current_country()!=expected_country) {
+    error="firmware regulatory domain does not match the declared operating country; no AWDL TX";return false;
   }
   if (!radio_ok()) {
     error="requested AWDL channel remains passive or unavailable; no AWDL TX";return false;
