@@ -55,6 +55,8 @@ if(NEKO_BUILD_IWX_CORE)
   add_library(neko_iwx_core STATIC
     ../iwxradio/src/iwx.cpp
     ../iwxradio/src/iwx_sta.cpp
+    ../iwxradio/src/wifi_sta.cpp
+    ../iwxradio/src/tap_linux.cpp
     ../iwxradio/src/iwx_scan.cpp
     ../iwxradio/src/fw.cpp
     ../iwxradio/src/rx_reorder.cpp
@@ -137,4 +139,12 @@ if(BUILD_TESTING)
   target_include_directories(neko_awdl_discovery_policy_test PRIVATE .)
   target_compile_options(neko_awdl_discovery_policy_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME linux_awdl_discovery_policy COMMAND neko_awdl_discovery_policy_test)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(neko_sta_tap_test tests/tap_linux_test.cpp ../iwxradio/src/tap_linux.cpp)
+  target_include_directories(neko_sta_tap_test PRIVATE ../iwxradio/src)
+  target_compile_options(neko_sta_tap_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME linux_station_tap_descriptor_policy COMMAND neko_sta_tap_test)
+  add_test(NAME linux_station_profile_fixture COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/sta_session_test.py")
 endif()

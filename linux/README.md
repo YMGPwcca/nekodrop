@@ -773,3 +773,73 @@ changes. The full OWL build and actual phone correlation must be
 verified on the target. If the phone exposes no matching interface,
 a real Apple device in Everyone mode is the most useful independent
 reference rather than continuing to tune based on unidentified peers.
+
+## P4a: actual upstream station beside AWDL (experimental)
+
+At ea0dea2 all 12 OWL tests passed, but the 60-second run observed zero
+frames matching the phone's mosey0/wondertap0 MAC despite 294 parsed
+actions and two AirDrop PTR packets from other or unconfirmed peers.
+The phone exposed wonder0 with a different MAC. Its cumulative counters
+show activity, not a channel or proof of delivery to this laptop.
+Use Zsh/Bash syntax: peer_mac=$(adb shell cat /sys/class/net/wonder0/address | tr -d '\r\n').
+
+NekoDrop upstream 62c5c4c documents dual-MAC userspace station + AWDL.
+Owly upstream 9d4b0fe documents AX210 8086:2725 exclusive mode; its
+concurrent Intel mode is tested on AX211 8086:51f0 only. Do not override
+its AX210 quirks to claim proven concurrent operation.
+
+This port now compiles and uses the original WifiStation class and
+StaDeviceOf<IwxDevice>, not a new WPA handshake. The Linux TapAdapter
+adopts a private inherited nonblocking TAP fd and maps carrier and
+Ethernet reads/writes to Linux. The AWDL radio loop demultiplexes
+station frames before the AWDL filters, services station timers and
+bounded Ethernet TX, and does not enable station yield or pause.
+It waits for station association and the existing AWDL handshake
+before signaling readiness. Failure to join or loss of the station
+aborts, rather than silently continuing in exclusive mode.
+
+The opt-in --keep-wifi launcher prepares the currently connected
+NetworkManager WPA2-Personal/DHCP IPv4 profile before PCI takeover.
+It reuses that AP's BSSID/channel and current station MAC, creates
+nonpersistent host nekosta0 and a memory-only NetworkManager profile,
+and gives the PMK in a sealed memfd to the privileged radio only.
+The local saved password is read for the selected profile, or prompted
+without echo. It is never passed in argv/env, written to disk or sent
+elsewhere. The PMK remains sensitive and exists in process memory.
+No original NetworkManager profile is changed. After association,
+NetworkManager supplies DHCP and routes on nekosta0; the AWDL helper
+remains isolated in its existing namespace. Gateway checks run
+during the bounded session; three consecutive misses abort and restore.
+A successful test proves the local gateway data path, not remote
+Internet uptime or successful AirDrop transfer.
+
+    cmake -S linux -B build-linux-p0 -DCMAKE_BUILD_TYPE=Release -DNEKO_BUILD_IWX_CORE=ON
+    cmake --build build-linux-p0 -j
+    ctest --test-dir build-linux-p0 --output-on-failure
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --keep-wifi --reg-country VN --rssi-threshold -85 --ble-beacon --bt-coex 1 --channel 6
+
+Use the actual physical country, not a forged firmware domain.
+The first implementation is WPA2-Personal only (IPv4 DHCP), 20 MHz,
+no STA aggregation/HE, 60s AWDL session, 17s application discovery after
+DHCP. Station 5 GHz requires firmware ACTIVE plus actual country match;
+it requests a passive scan when needed and refuses unauthorized TX.
+Prefer a 2.4 GHz AP for initial validation if the domain is unresolved.
+A missing active profile, unsupported security/band or unreachable
+original gateway refuses the trial before unbinding. On normal/handled
+failure the temporary profile is removed and the old profile reactivated
+after verified iwlwifi restoration. A forced kill/kernel failure may
+require local recovery.
+
+IMPORTANT: this does not promise uninterrupted TCP sessions. Taking
+over the single PCI radio still briefly disconnects iwlwifi; the goal is
+to restore network service using the userspace STA during AirDrop rather
+than only after AirDrop. A second network interface is needed for a
+truly interruption-free transition until an always-on backend is proven.
+P4 gateway continuity and AirDrop HTTPS results are separate gates.
+The old exclusive probes now require the explicit --allow-wifi-disconnect
+flag when launched via run-awdl.py (including historical examples above).
+This prevents accidentally running another exclusive session.
+No full hardware/NetworkManager
+integration test was possible in the container. The Linux TAP descriptor
+fixture passed GCC Release and ASan/UBSan; the WPA2 PMK/profile fixture
+passed locally. Expect 17 Linux tests and existing 12 OWL tests.

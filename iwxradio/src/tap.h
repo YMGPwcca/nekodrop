@@ -5,6 +5,10 @@
  * the frames needs rewriting. */
 #pragma once
 
+#ifdef __linux__
+#include "tap_linux.h"
+#else
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -102,3 +106,5 @@ private:
 
 
 
+
+#endif // __linux__

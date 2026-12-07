@@ -5,6 +5,7 @@ import argparse
 from contextlib import nullcontext
 import ipaddress
 from awdl_tap import TapSession
+from sta_session import StaSession
 import os
 from pathlib import Path
 import re
@@ -37,7 +38,19 @@ def main():
                    help="Intel Bluetooth coexistence: 1 network, 2 Bluetooth first, 3 Wi-Fi first")
     p.add_argument("--observe-peer-mac",
                    help="own test device AWDL transmitter MAC; count matching frames only")
+    p.add_argument("--keep-wifi", action="store_true",
+                   help="experimental dual-MAC STA + AWDL; reuse current WPA2/DHCP network")
+    p.add_argument("--allow-wifi-disconnect", action="store_true",
+                   help="explicitly allow the old exclusive radio probes")
     args = p.parse_args()
+    if args.keep_wifi and args.allow_wifi_disconnect:
+        p.error("choose --keep-wifi or --allow-wifi-disconnect")
+    if not args.keep_wifi and not args.allow_wifi_disconnect:
+        p.error("exclusive probes disconnect Wi-Fi; use --keep-wifi or explicitly --allow-wifi-disconnect")
+    if args.keep_wifi:
+        if args.mdns_probe or args.peer_ip:
+            p.error("--keep-wifi currently supports discovery only")
+        args.discover_probe = True
     if args.observe_peer_mac is not None:
         if not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", args.observe_peer_mac):
             p.error("--observe-peer-mac requires a six-byte unicast MAC")
@@ -94,6 +107,8 @@ def main():
     owl_rc = radio_rc = 1
     ping_rc = None
     cleanup_ok = True
+    station = StaSession(args.bdf, args.reg_country) if args.keep_wifi else None
+    station_ok = False
     try:
         ble_cmd = [sys.executable, "-I", "-B", str(root / "linux/awdl_ble.py"),
                    "--adapter", args.ble_adapter]
@@ -108,16 +123,25 @@ def main():
             if target == tap.address:
                 raise RuntimeError('test peer must not be the local TAP address')
             tap.setup()
+        radio_env = dict(os.environ, NEKO_RADIO_FD=str(a.fileno()),
+                         NEKO_AWDL_DATA="1" if tap else "0",
+                         NEKO_AWDL_LONG_DISCOVERY="1" if args.discover_probe else "0",
+                         NEKO_READY_FD=str(ready_w), NEKO_AWDL_CHANNEL=str(args.channel),
+                         NEKO_BT_COEX=str(args.bt_coex), NEKO_AWDL_REG_COUNTRY=args.reg_country)
+        for key in ("NEKO_STA_CONFIG_FD", "NEKO_STA_TAP_FD"):
+            radio_env.pop(key, None)
+        radio_fds = (a.fileno(), ready_w) if ready_w >= 0 else (a.fileno(),)
+        if station:
+            station.setup()
+            radio_fds += station.fds()
+            radio_env.update(station.env())
         radio = subprocess.Popen(
             ["bash", str(root / "linux/vfio-smoke.sh"), "--accept-awdl-link",
              args.bdf, str(radio_bin)],
-            cwd=root, pass_fds=(a.fileno(), ready_w) if ready_w >= 0 else (a.fileno(),),
-            start_new_session=True,
-            env=dict(os.environ, NEKO_RADIO_FD=str(a.fileno()),
-                     NEKO_AWDL_DATA="1" if tap else "0",
-                     NEKO_AWDL_LONG_DISCOVERY="1" if args.discover_probe else "0",
-                     NEKO_READY_FD=str(ready_w), NEKO_AWDL_CHANNEL=str(args.channel),
-                     NEKO_BT_COEX=str(args.bt_coex), NEKO_AWDL_REG_COUNTRY=args.reg_country))
+            cwd=root, pass_fds=radio_fds, start_new_session=True, env=radio_env)
+        if station:
+            station.started = True
+            station.close_fds()
         a.close()
         if ready_w >= 0:
             os.close(ready_w)
@@ -139,11 +163,13 @@ def main():
         b.close()
         if args.discover_probe:
             # Wait for the privileged radio to accept every OWL control record.
-            if not select.select([ready_r], [], [], 20)[0] or os.read(ready_r, 1) != b"R":
+            if not select.select([ready_r], [], [], 30 if station else 20)[0] or os.read(ready_r, 1) != b"R":
                 raise RuntimeError("radio readiness handshake did not complete")
             os.close(ready_r)
             ready_r = -1
-            ping = tap.discover(uid, gid, engine_dir, duration=50)
+            if station:
+                station.activate()
+            ping = tap.discover(uid, gid, engine_dir, duration=17 if station else 50)
             if args.ble_beacon:
                 beacon = subprocess.Popen(ble_cmd, **ble_kwargs)
         elif tap:
@@ -156,10 +182,12 @@ def main():
                 else:
                     print(f"P3c2 IPv6 echo test: {target}%awdl0", flush=True)
                     ping = tap.ping(target)
+        if station:
+            station_ok = station.observe(owl)
         owl_rc = owl.wait(timeout=80 if args.discover_probe else 40)
         if ping:
             ping_rc = ping.wait(timeout=10)
-    except (KeyboardInterrupt, subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError, RuntimeError) as e:
+    except (KeyboardInterrupt, subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError, RuntimeError, ValueError) as e:
         print(f"AWDL probe interrupted/failed: {e}", file=sys.stderr)
     finally:
         a.close()
@@ -200,6 +228,14 @@ def main():
                 except subprocess.TimeoutExpired:
                     print("Radio wrapper did not exit; inspect driver state locally, reboot if needed.",
                           file=sys.stderr)
+        if station:
+            try:
+                station.close()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                print(f"Station cleanup failed: {e}", file=sys.stderr)
+                cleanup_ok = False
+            print("P4 concurrent station gateway continuity " +
+                  ("PASS" if station_ok and radio_rc == 0 and cleanup_ok else "NOT CONFIRMED"), flush=True)
         if tap:
             try:
                 tap.close()
@@ -218,7 +254,7 @@ def main():
                 print(f"P3c2 {probe_kind} not confirmed; inspect TAP/data counters")
         else:
             print(f"P3c1 process exits: OWL={owl_rc}, radio/rollback={radio_rc}")
-    return 0 if cleanup_ok and owl_rc == radio_rc == 0 and (not tap or ping_rc == 0) and (not args.ble_beacon or beacon_rc == 0) else 1
+    return 0 if cleanup_ok and owl_rc == radio_rc == 0 and (not tap or ping_rc == 0) and (not args.ble_beacon or beacon_rc == 0) and (not station or station_ok) else 1
 
 if __name__ == "__main__":
     sys.exit(main())
