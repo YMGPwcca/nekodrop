@@ -5,13 +5,14 @@
 #include <optional>
 #include <string_view>
 
-enum class LinuxProbeMode { Prepare, Boot, Init, RadioRx };
+enum class LinuxProbeMode { Prepare, Boot, Init, RadioRx, RadioTx };
 
 inline std::optional<LinuxProbeMode> linux_probe_mode(std::string_view arg) {
   if (arg == "--probe") return LinuxProbeMode::Prepare;
   if (arg == "--boot") return LinuxProbeMode::Boot;
   if (arg == "--init") return LinuxProbeMode::Init;
   if (arg == "--radio-rx") return LinuxProbeMode::RadioRx;
+  if (arg == "--radio-tx") return LinuxProbeMode::RadioTx;
   return std::nullopt;
 }
 

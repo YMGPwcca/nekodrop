@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 export LC_ALL=C
 if [[ $# != 3 || $EUID != 0 ]]; then
-  echo 'Usage (local console, as root): vfio-smoke.sh {--accept-wifi-disconnect|--accept-firmware-boot|--accept-firmware-init|--accept-radio-rx} <AX210 BDF> <probe executable>' >&2
+  echo 'Usage (local console, as root): vfio-smoke.sh {--accept-wifi-disconnect|--accept-firmware-boot|--accept-firmware-init|--accept-radio-rx|--accept-radio-tx} <AX210 BDF> <probe executable>' >&2
   exit 2
 fi
 active=0
@@ -13,6 +13,7 @@ case "$1" in
   --accept-firmware-boot) active=1; mode=--boot ;;
   --accept-firmware-init) active=1; mode=--init ;;
   --accept-radio-rx) active=1; mode=--radio-rx ;;
+  --accept-radio-tx) active=1; mode=--radio-tx ;;
   *) echo 'Unknown probe mode' >&2; exit 2 ;;
 esac
 if [[ $active == 1 ]]; then

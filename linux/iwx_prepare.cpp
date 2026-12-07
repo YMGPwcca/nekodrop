@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
         d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::Boot) ||
         d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::Init) ||
         d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::RadioRx) ||
+        d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::RadioTx) ||
         d.prepare_linux("invalid",default_dir,error,static_cast<LinuxProbeMode>(99))) return 1;
     if (check_firmware("/dev/null",error)) return 1;
     std::cout << "IwxDevice core link and fail-closed checks PASS\n";
@@ -53,7 +54,9 @@ int main(int argc, char **argv) {
     if (check_firmware(default_dir,error)) {
       IwxDevice d(log);
       if (d.prepare_linux(argv[2],default_dir,error,mode)) {
-        if (mode == LinuxProbeMode::RadioRx)
+        if (mode == LinuxProbeMode::RadioTx)
+          std::cout << "Intel radio TX/RX probe PASS (test hotspot response verified)\n";
+        else if (mode == LinuxProbeMode::RadioRx)
           std::cout << "Intel radio RX probe PASS (no host TX submitted)\n";
         else if (mode == LinuxProbeMode::Init)
           std::cout << "Intel firmware INIT/NVM probe PASS (no monitor/STA/TX started)\n";
@@ -65,7 +68,7 @@ int main(int argc, char **argv) {
       }
     }
   } else {
-    std::cerr << "usage: neko_iwx_prepare --self-test | --firmware-check [dir] | --probe BDF | --boot BDF | --init BDF | --radio-rx BDF\n";
+    std::cerr << "usage: neko_iwx_prepare --self-test | --firmware-check [dir] | --probe BDF | --boot BDF | --init BDF | --radio-rx BDF | --radio-tx BDF\n";
     return 2;
   }
   std::cerr << "FAIL: " << error << '\n'; return 1;

@@ -11,6 +11,7 @@ int main() {
   check(linux_probe_mode("--boot") == LinuxProbeMode::Boot, "boot mode");
   check(linux_probe_mode("--init") == LinuxProbeMode::Init, "init mode");
   check(linux_probe_mode("--radio-rx") == LinuxProbeMode::RadioRx, "radio RX mode");
+  check(linux_probe_mode("--radio-tx") == LinuxProbeMode::RadioTx, "radio TX mode");
   check(!linux_probe_mode("--init-extra") && !linux_probe_mode(""), "unknown mode");
   const std::array<uint8_t,6> mac{2,1,2,3,4,5};
   check(!linux_init_error(true,true,8,0,false,3,3,mac), "valid INIT");

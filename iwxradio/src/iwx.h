@@ -323,6 +323,7 @@ private:
   bool run_init_sequence(std::string &error);
 #ifdef __linux__
   bool linux_radio_rx(std::string &error);
+  bool linux_radio_tx(std::string &error);
 #endif
   void set_ltr();
 

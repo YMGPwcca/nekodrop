@@ -27,6 +27,7 @@
 #include "iwx_soc.h"
 #ifdef __linux__
 #include "linux_radio_probe.h"
+#include "linux_tx_probe.h"
 #include "crypto.h"
 #endif
 
@@ -1434,12 +1435,135 @@ bool IwxDevice::linux_radio_rx(std::string &error) {
   return true;
 }
 
+// P3b: bounded directed-SSID discovery of an operator-owned test hotspot.
+// Require an actual over-air response as well as firmware TX completion.
+// The probe does not authenticate, associate, or send data frames.
+bool IwxDevice::linux_radio_tx(std::string &error) {
+  using namespace linux_tx_probe;
+  if (!healthy() || !_lar_enabled || _current_mcc.empty() || _tx_stats.submitted) {
+    error = "TX probe requires fresh healthy firmware and regulatory state"; return false;
+  }
+  Mac address{};
+  if (!crypto::random_bytes(address.data(),address.size())) {
+    error = "listener address RNG failed"; return false;
+  }
+  address[0] = static_cast<uint8_t>((address[0] | 2) & ~1);
+  _opt.verbose = true;
+  struct Discovery {
+    std::optional<Mac> target;
+    bool ambiguous = false;
+  };
+  auto poll_until = [&](uint8_t ch, uint64_t duration, auto done) -> bool {
+    const uint64_t end = now_us() + duration;
+    while (now_us() < end && !done()) {
+      check_health();
+      if (!healthy() || !allowed_channel(ch,channel_flags(ch))) {
+        error = "firmware health or regulatory state changed"; return false;
+      }
+      const auto gp = rd(IWX_CSR_GP_CNTRL);
+      if (gp == UINT32_MAX || !(gp & IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW)) {
+        error = "radio disabled or inaccessible"; return false;
+      }
+      if (poll() == 0) delay_us(100);
+    }
+    check_health();
+    if (!healthy()) { error = "firmware health failed"; return false; }
+    return true;
+  };
+  bool started = false;
+  uint8_t target_channel = 0;
+  std::optional<Mac> target;
+  _log("P3b: passive discovery of operator-owned NekoDrop-Test hotspot");
+  for (uint8_t ch : channels) {
+    if (!allowed_channel(ch,channel_flags(ch))) continue;
+    if (!(started ? set_channel(ch,20) : start_monitor(ch,20,address.data()))) {
+      error = "TX probe listener setup failed"; return false;
+    }
+    started = true;
+    if (!_phy_added || !_mac_added || !_binding_added || !_sta_added || !_queue_enabled) {
+      error = "incomplete listener contexts"; return false;
+    }
+    auto seen = std::make_shared<Discovery>();
+    set_rx_handler([seen,ch,address](const RxFrame &f) {
+      if (f.channel != ch) return;
+      const auto ap = match_ap(f.data,f.len,false,address);
+      if (!ap) return;
+      if (seen->target && *seen->target != *ap) seen->ambiguous = true;
+      else seen->target = ap;
+    });
+    const bool ok = poll_until(ch,1200000,[&]{return seen->ambiguous;});
+    set_rx_handler({});
+    if (!ok) return false;
+    if (seen->ambiguous) {
+      error = "multiple APs with the test SSID; use only one test hotspot"; return false;
+    }
+    if (seen->target) {
+      target = seen->target; target_channel = ch; break;
+    }
+  }
+  if (!target) {
+    error = "TX not attempted: NekoDrop-Test hotspot not found on allowed 2.4 GHz channels";
+    return false;
+  }
+  if (_dataq.queued || _cmdq.queued || _tx_stats.submitted) {
+    error = "nonempty TX or command queue before probe"; return false;
+  }
+  _log("P3b test hotspot found on channel " + std::to_string(target_channel));
+  auto responses = std::make_shared<unsigned>(0);
+  set_rx_handler([responses,address,target,target_channel](const RxFrame &f) {
+    if (f.channel != target_channel) return;
+    const auto ap = match_ap(f.data,f.len,true,address);
+    if (ap && ap == target) ++*responses;
+  });
+  const bool tx_ok = [&]() -> bool {
+    TxRate rate;
+    rate.kind = TxRate::Legacy;
+    rate.mbps_x2 = 12;
+    for (unsigned i=0; i<3 && !*responses; ++i) {
+      check_health();
+      const auto gp = rd(IWX_CSR_GP_CNTRL);
+      if (!healthy() || !allowed_channel(target_channel,channel_flags(target_channel)) ||
+          gp == UINT32_MAX || !(gp & IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW)) {
+        error = "TX regulatory, RF kill or health gate closed"; return false;
+      }
+      const auto frame = request(address,i);
+      if (frame.empty() || !transmit(frame.data(),frame.size(),rate)) {
+        error = "probe request submission failed"; return false;
+      }
+      if (!poll_until(target_channel,1000000,[&]{
+            return _tx_stats.completed == _tx_stats.submitted && *responses != 0;
+          })) return false;
+      if (_dataq.queued || _tx_stats.completed != _tx_stats.submitted ||
+          _tx_stats.failed || _tx_stats.acked != _tx_stats.submitted) {
+        error = "firmware TX completion missing or unsuccessful"; return false;
+      }
+    }
+    return true;
+  }();
+  set_rx_handler({});
+  _log("P3b TX submitted=" + std::to_string(_tx_stats.submitted) +
+       " completed=" + std::to_string(_tx_stats.completed) +
+       " success/direct-done=" + std::to_string(_tx_stats.acked) +
+       " failed=" + std::to_string(_tx_stats.failed) +
+       " probe-responses=" + std::to_string(*responses));
+  if (!tx_ok) return false;
+  if (!passed(_tx_stats.submitted,_tx_stats.completed,_tx_stats.acked,
+              _tx_stats.failed,_dataq.queued,*responses,healthy()) ||
+      _cmdq.queued ||
+      std::any_of(_cmd_slots.begin(),_cmd_slots.end(),[](const CmdSlot &s){return s.pending;})) {
+    error = "TX not verified over air: missing matching response or undrained queue"; return false;
+  }
+  _log("P3b over-air TX/RX PASS: firmware completion and matching hotspot probe response");
+  return true;
+}
+
 // P2a: exercise the real upstream identification, firmware parser and RX/TX
-// ring allocator. Explicit modes progress through ALIVE, NVM and radio RX.
+// ring allocator. Explicit modes progress through ALIVE, NVM and radio RX/TX.
 bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmware_dir,
                               std::string &error, LinuxProbeMode mode) {
   if (mode != LinuxProbeMode::Prepare && mode != LinuxProbeMode::Boot &&
-      mode != LinuxProbeMode::Init && mode != LinuxProbeMode::RadioRx) {
+      mode != LinuxProbeMode::Init && mode != LinuxProbeMode::RadioRx &&
+      mode != LinuxProbeMode::RadioTx) {
     error = "invalid Linux probe mode";
     return false;
   }
@@ -1498,7 +1622,9 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
   };
   bool ok = prepare();
   if (ok && mode != LinuxProbeMode::Prepare) {
-    _log(mode == LinuxProbeMode::RadioRx ?
+    _log(mode == LinuxProbeMode::RadioTx ?
+         "P3b: firmware INIT then bounded test-hotspot TX/RX" :
+         mode == LinuxProbeMode::RadioRx ?
          "P3a: firmware INIT then over-air listener RX; no host frame TX" :
          mode == LinuxProbeMode::Init ?
          "P2c: firmware ALIVE/PNVM/INIT/NVM probe; no station, monitor or frame TX" :
@@ -1520,7 +1646,8 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
         _log("P2b ALIVE confirmed by RX DMA");
         _log(_pnvm_done ? "P2b PNVM_INIT_COMPLETE confirmed" :
                          "P2b PNVM skipped by upstream (no SKU ID)");
-        if (mode == LinuxProbeMode::Init || mode == LinuxProbeMode::RadioRx) {
+        if (mode == LinuxProbeMode::Init || mode == LinuxProbeMode::RadioRx ||
+            mode == LinuxProbeMode::RadioTx) {
           _open = true; // same point in the lifecycle as upstream open()
           check_health();
           if (!healthy() || !run_init_sequence(error)) {
@@ -1555,6 +1682,10 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
           }
         }
         if (ok && mode == LinuxProbeMode::RadioRx && !linux_radio_rx(error)) {
+          if (!_proxy.failed() && !healthy()) dump_error_tables();
+          ok = false;
+        }
+        if (ok && mode == LinuxProbeMode::RadioTx && !linux_radio_tx(error)) {
           if (!_proxy.failed() && !healthy()) dump_error_tables();
           ok = false;
         }

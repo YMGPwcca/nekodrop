@@ -212,5 +212,40 @@ For Linux AX210 the CSR MAC decode now takes the final two bytes from the
 low half of the second register, consistent with Linux iwlwifi
 (iwl_flip_hw_address in iwl-nvm-parse.c). Windows behavior is unchanged.
 Compare the NVM MAC locally with ethtool -P wlan0 before running the test;
-the actual permanent address need not be shared. Hardware RX and corrected
-MAC identity remain to be confirmed; host frame TX is the next stage.
+the actual permanent address need not be shared. Hardware result for commit 9b07122: 10/10 offline tests passed on the
+target CachyOS AX210, followed by 2291 frames and 618 beacons across
+channels 6, 1 and 11, zero host TX submissions, and successful VFIO FLR
+and iwlwifi rebind. The corrected MAC no longer ends in 00:00; comparison
+with the kernel permanent MAC is still pending (wlan0 was not present).
+
+## P3b: bounded over-air TX/RX test
+
+Create a temporary visible 2.4 GHz hotspot that you own on a separate
+phone or AP, named exactly NekoDrop-Test. Keep only one AP with that
+SSID nearby; a secured hotspot is fine and no password is needed.
+No clients need to associate. This probe does not join the hotspot.
+
+Build with NEKO_BUILD_IWX_CORE=ON, pass all eleven offline tests and
+check the pinned firmware. Then run at a local console:
+
+    sudo bash linux/vfio-smoke.sh --accept-radio-tx 0000:c0:00.0 ./build-linux-p0/neko_iwx_prepare
+
+The driver passively visits allowed 2.4 GHz channels (1-13, preferring
+6/1/11), at 20 MHz, and sends nothing until it hears the exact test SSID.
+It requires both VALID and ACTIVE channel flags and an enabled radio.
+It submits at most three normal directed-SSID Probe Requests, one at
+a time, using a fresh local unicast address and the upstream TX ring.
+Success requires a drained TX queue, successful firmware completions
+(including DIRECT_DONE for broadcast), and a Probe Response from the
+detected test AP addressed to the fresh listener MAC. A successful
+broadcast completion alone is not proof of RF transmission or an ACK.
+No association, data frames, or regulatory changes are performed.
+Only aggregate counters are printed; no capture is stored. Turn off the
+test hotspot afterward. If no hotspot is found, no host TX is submitted.
+A missing response is inconclusive about the physical radio; use a
+known responsive AP and collect the exact output for diagnosis.
+
+The existing 45-second timeout, VFIO reset, IOMMU isolation, and recovery
+FLR/rebind apply. This active hardware test and integrated build have not
+yet been validated on the target. Passing it would verify management
+frame TX/RX, not yet AWDL, AirDrop, or concurrent Wi-Fi.
