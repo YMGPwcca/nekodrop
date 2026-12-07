@@ -267,7 +267,10 @@ user's UID/GID before executing it. No public listening socket is created.
 
 Build the radio with NEKO_BUILD_IWX_CORE=ON and pass its twelve offline
 tests. Then, as a normal user, fetch/build the pinned OWL source and run
-its real MIF generator/parser self-test:
+its real MIF generator/parser self-test. The preparation script initializes
+only the required radiotap submodule (pinned at
+94984dd829a605a2d7af55241145c159607f3b30), including on an existing checkout;
+no googletest checkout is required:
 
     bash linux/prepare-owl.sh
 

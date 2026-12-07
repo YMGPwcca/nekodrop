@@ -7,6 +7,10 @@ set(OWL_SOURCE_DIR "" CACHE PATH "Pinned OWL source checkout")
 if(NOT EXISTS "${OWL_SOURCE_DIR}/src/state.c")
   message(FATAL_ERROR "Run linux/prepare-owl.sh first")
 endif()
+if(NOT EXISTS "${OWL_SOURCE_DIR}/radiotap/radiotap.c" OR
+   NOT EXISTS "${OWL_SOURCE_DIR}/radiotap/radiotap.h")
+  message(FATAL_ERROR "Missing pinned radiotap submodule; rerun linux/prepare-owl.sh")
+endif()
 set(OWL_NAMES log state election sync channel schedule tx rx frame crc32 wire
     peers version hashmap siphash24 circular_buffer)
 list(TRANSFORM OWL_NAMES PREPEND "${OWL_SOURCE_DIR}/src/")
