@@ -161,7 +161,8 @@ class DiscoverServer(ThreadingHTTPServer):
         pass  # Do not print untrusted HTTP content or peer addresses.
 
 
-def run(source, engine):
+def run(source, engine, duration=DURATION):
+    max_announcements = MAX_ANNOUNCEMENTS if duration == DURATION else 64
     mdns, receiver, transfer = engine
     iface = socket.if_nametoindex('awdl0')
     index = struct.pack('=I', iface)
@@ -202,9 +203,9 @@ def run(source, engine):
             start = time.monotonic()
             next_announcement, last_send = start, start - 1
             try:
-                while time.monotonic() - start < DURATION:
+                while time.monotonic() - start < duration:
                     now = time.monotonic()
-                    if now >= next_announcement and announcements < MAX_ANNOUNCEMENTS:
+                    if now >= next_announcement and announcements < max_announcements:
                         send(wire, group)
                         announcements += 1
                         last_send = now
@@ -230,7 +231,7 @@ def run(source, engine):
                     if relevant:
                         local_queries += 1
                         now = time.monotonic()
-                        if now - last_send >= 0.2 and announcements < MAX_ANNOUNCEMENTS:
+                        if now - last_send >= 0.2 and announcements < max_announcements:
                             send(wire, (str(addr), 5353, 0, iface) if all(x[2] for x in relevant) else group)
                             announcements += 1
                             last_send = now
@@ -297,6 +298,7 @@ def main():
     p.add_argument('source', nargs='?', type=ipaddress.IPv6Address)
     p.add_argument('--self-test', action='store_true')
     p.add_argument('--engine-dir', required=True)
+    p.add_argument('--duration', type=int, choices=(17, 50), default=DURATION)
     a = p.parse_args()
     engine = load_engine(a.engine_dir)
     if a.self_test:
@@ -304,7 +306,7 @@ def main():
     if not a.source or not a.source.is_link_local or a.source.scope_id or __import__('os').geteuid() == 0:
         p.error('run unprivileged with the unscoped awdl0 link-local address')
     try:
-        return run(a.source, engine)
+        return run(a.source, engine, a.duration)
     except (OSError, RuntimeError) as e:
         print(f'P3c3 discovery probe failed: {type(e).__name__}', flush=True)
         return 1

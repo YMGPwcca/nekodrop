@@ -143,6 +143,9 @@ int main(int argc,char **argv) {
   struct data_probe dp;
   const int tap_mode=data_probe_init(&dp,&self);
   if(tap_mode<0){fprintf(stderr,"Invalid inherited TAP setup\n");return 1;}
+  const int extended=neko_long_discovery();
+  const struct neko_session_limits limits=neko_limits(extended);
+  if(extended && !tap_mode){fprintf(stderr,"Extended discovery requires TAP\n");return 1;}
   const struct ether_addr filter=AWDL_BSSID;
   const uint8_t ch=6;
   if ((!tap_mode && make_mac(&self)<0) ||
@@ -160,8 +163,8 @@ int main(int argc,char **argv) {
   uint64_t start=clock_time_us(),next_psf=start,next_mif=start+55000,next_elect=start+1000000;
   uint64_t last_send=0;
   int failed=0;
-  printf("OWL connected (unprivileged, channel 6); 20s AWDL PSF/MIF exchange; RSSI threshold=%d dBm\n",(int)threshold);fflush(stdout);
-  while (clock_time_us()-start<20000000) {
+  printf("OWL connected (unprivileged, channel 6); %us AWDL PSF/MIF exchange; RSSI threshold=%d dBm\n",limits.seconds,(int)threshold);fflush(stdout);
+  while (clock_time_us()-start<(uint64_t)limits.seconds*1000000) {
     struct neko_link_packet p;
     for (unsigned i=0;i<64;++i) {
       int r=neko_link_recv(fd,&p);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "awdl_ipv6.h"
+#include "awdl_session.h"
 #include "ipv6_probe_diag.h"
 #include "pending_mdns.h"
 #include "awdl_link_wire.h"
@@ -16,13 +17,12 @@
 #include <sys/ioctl.h>
 
 #define DATA_QUEUE 16
-#define DATA_LIMIT 64
 struct data_entry { size_t len; uint64_t expires; uint8_t frame[NEKO_ETH_MAX]; };
 struct data_probe {
   int fd;
   struct data_entry q[DATA_QUEUE];
   struct mdns_pending pending;
-  unsigned host_tx,tx,rx,invalid,expired,rx_unknown;
+  unsigned host_tx,tx,rx,invalid,expired,rx_unknown,tx_limit;
   unsigned missing,unvalidated,wrong_source,peak_valid;
   uint8_t local_ip[16];
   unsigned host_kind[NEKO_IP_KINDS],tx_kind[NEKO_IP_KINDS],
@@ -34,6 +34,7 @@ static inline int hex_digit(char c) {
 /* 0 = normal action-only mode; 1 = validated TAP; -1 = invalid setup. */
 static inline int data_probe_init(struct data_probe *d,struct ether_addr *self) {
   memset(d,0,sizeof(*d)); d->fd=-1;
+  d->tx_limit=neko_limits(neko_long_discovery()).data_limit;
   const char *fd=getenv("NEKO_TAP_FD"),*mac=getenv("NEKO_TAP_MAC");
   if (!fd && !mac) return 0;
   if (!fd || !mac || strlen(mac)!=12) return -1;
@@ -136,7 +137,7 @@ static inline unsigned current_valid_peers(struct awdl_state *s) {
 static inline int data_send(struct data_probe *d,struct awdl_state *s,
                             struct ieee80211_state *ieee,int radio,uint64_t now,
                             uint64_t *last) {
-  if (d->tx>=DATA_LIMIT || now-*last<20000) return 0;
+  if (d->tx>=d->tx_limit || now-*last<20000) return 0;
   const unsigned valid=current_valid_peers(s);
   if (valid>d->peak_valid) d->peak_valid=valid;
   if (!valid) return 0;

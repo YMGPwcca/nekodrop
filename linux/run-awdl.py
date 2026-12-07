@@ -8,6 +8,7 @@ from awdl_tap import TapSession
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -25,7 +26,14 @@ def main():
                    help="use isolated TAP and browse AirDrop DNS-SD instead of echo")
     p.add_argument("--discover-probe", action="store_true",
                    help="advertise a discovery-only AirDrop receiver; refuse all transfers")
+    p.add_argument("--ble-beacon", action="store_true",
+                   help="opt in to a temporary anonymous BlueZ wake advertisement")
+    p.add_argument("--ble-adapter", default="hci0", help="existing powered LE adapter")
     args = p.parse_args()
+    if args.ble_beacon and not args.discover_probe:
+        p.error("--ble-beacon requires --discover-probe")
+    if not re.fullmatch(r"hci[0-9]{1,3}", args.ble_adapter):
+        p.error("invalid Bluetooth adapter")
     if args.mdns_probe and args.discover_probe:
         p.error("choose --mdns-probe or --discover-probe")
     if (args.mdns_probe or args.discover_probe) and args.peer_ip:
@@ -61,12 +69,23 @@ def main():
     if args.discover_probe and not all((engine_dir / f).is_file() for f in ("receiver.py", "mdns.py", "transfer.py")):
         p.error("run linux/prepare-airdrop.sh as your normal user first")
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    radio = owl = ping = None
+    radio = owl = ping = beacon = None
+    ready_r = ready_w = -1
+    beacon_rc = None
     tap = TapSession() if args.data_probe else None
     owl_rc = radio_rc = 1
     ping_rc = None
     cleanup_ok = True
     try:
+        ble_cmd = [sys.executable, "-I", "-B", str(root / "linux/awdl_ble.py"),
+                   "--adapter", args.ble_adapter]
+        ble_kwargs = dict(user=uid, group=gid, extra_groups=[],
+                          env={"PATH": os.defpath, "LANG": "C"})
+        if args.ble_beacon:
+            # Do not touch VFIO if the BlueZ dependency or adapter is absent.
+            subprocess.run(ble_cmd + ["--check"], check=True, timeout=10, **ble_kwargs)
+        if args.discover_probe:
+            ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
         if tap:
             if target == tap.address:
                 raise RuntimeError('test peer must not be the local TAP address')
@@ -74,11 +93,18 @@ def main():
         radio = subprocess.Popen(
             ["bash", str(root / "linux/vfio-smoke.sh"), "--accept-awdl-link",
              args.bdf, str(radio_bin)],
-            cwd=root, pass_fds=(a.fileno(),), start_new_session=True,
+            cwd=root, pass_fds=(a.fileno(), ready_w) if ready_w >= 0 else (a.fileno(),),
+            start_new_session=True,
             env=dict(os.environ, NEKO_RADIO_FD=str(a.fileno()),
-                     NEKO_AWDL_DATA="1" if tap else "0"))
+                     NEKO_AWDL_DATA="1" if tap else "0",
+                     NEKO_AWDL_LONG_DISCOVERY="1" if args.discover_probe else "0",
+                     NEKO_READY_FD=str(ready_w)))
         a.close()
-        owl_env = {"PATH": os.defpath, "LANG": "C", "NEKO_RADIO_FD": str(b.fileno())}
+        if ready_w >= 0:
+            os.close(ready_w)
+            ready_w = -1
+        owl_env = {"PATH": os.defpath, "LANG": "C", "NEKO_RADIO_FD": str(b.fileno()),
+                   "NEKO_AWDL_LONG_DISCOVERY": "1" if args.discover_probe else "0"}
         fds = (b.fileno(),)
         if tap:
             fds += (tap.fd,)
@@ -90,8 +116,14 @@ def main():
                 user=uid, group=gid, extra_groups=[], env=owl_env)
         b.close()
         if args.discover_probe:
-            # Start announcing early enough for a phone scanning the 20s session.
-            ping = tap.discover(uid, gid, engine_dir)
+            # Wait for the privileged radio to accept every OWL control record.
+            if not select.select([ready_r], [], [], 20)[0] or os.read(ready_r, 1) != b"R":
+                raise RuntimeError("radio readiness handshake did not complete")
+            os.close(ready_r)
+            ready_r = -1
+            ping = tap.discover(uid, gid, engine_dir, duration=50)
+            if args.ble_beacon:
+                beacon = subprocess.Popen(ble_cmd, **ble_kwargs)
         elif tap:
             # Give OWL time to discover peers and synchronize. No host routes.
             try:
@@ -102,7 +134,7 @@ def main():
                 else:
                     print(f"P3c2 IPv6 echo test: {target}%awdl0", flush=True)
                     ping = tap.ping(target)
-        owl_rc = owl.wait(timeout=40)
+        owl_rc = owl.wait(timeout=80 if args.discover_probe else 40)
         if ping:
             ping_rc = ping.wait(timeout=10)
     except (KeyboardInterrupt, subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError, RuntimeError) as e:
@@ -110,6 +142,18 @@ def main():
     finally:
         a.close()
         b.close()
+        for fd in (ready_r, ready_w):
+            if fd >= 0:
+                os.close(fd)
+        if beacon is not None:
+            if beacon.poll() is None:
+                beacon.terminate()
+            try:
+                beacon_rc = beacon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                beacon.kill()
+                beacon_rc = beacon.wait()
+            print(f"P3c3 BLE process exit={beacon_rc}", flush=True)
         if ping is not None and ping.poll() is None:
             ping.terminate()
             try:
@@ -126,7 +170,7 @@ def main():
                 owl.wait()
         if radio is not None:
             try:
-                radio_rc = radio.wait(timeout=55)
+                radio_rc = radio.wait(timeout=100 if args.discover_probe else 55)
             except subprocess.TimeoutExpired:
                 os.killpg(radio.pid, signal.SIGTERM)
                 try:
@@ -152,7 +196,7 @@ def main():
                 print(f"P3c2 {probe_kind} not confirmed; inspect TAP/data counters")
         else:
             print(f"P3c1 process exits: OWL={owl_rc}, radio/rollback={radio_rc}")
-    return 0 if cleanup_ok and owl_rc == radio_rc == 0 and (not tap or ping_rc == 0) else 1
+    return 0 if cleanup_ok and owl_rc == radio_rc == 0 and (not tap or ping_rc == 0) and (not args.ble_beacon or beacon_rc == 0) else 1
 
 if __name__ == "__main__":
     sys.exit(main())

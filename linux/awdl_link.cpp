@@ -7,6 +7,8 @@
 #include "awdl_link_wire.h"
 #include "awdl_action_policy.h"
 #include "awdl_ipv6.h"
+#include "awdl_session.h"
+#include <climits>
 #include <cstdlib>
 
 #include <array>
@@ -21,6 +23,19 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
   namespace link = neko::awdl_link;
   const char *mode=std::getenv("NEKO_AWDL_DATA");
   const bool data_mode=mode && std::string_view(mode)=="1";
+  const bool extended=neko_long_discovery();
+  const auto limits=neko_limits(extended);
+  int ready_fd=-1;
+  if (extended) {
+    const char *value=std::getenv("NEKO_READY_FD");
+    char *end=nullptr; errno=0;
+    const long n=value?std::strtol(value,&end,10):-1;
+    if (!data_mode || !value || !*value || errno || !end || *end ||
+        n<3 || n>INT_MAX || n==fd) {
+      error="extended discovery needs data mode and a private readiness pipe"; return false;
+    }
+    ready_fd=static_cast<int>(n);
+  }
   if (fd<3 || !neko_link_valid_fd(fd)) {
     error="AWDL needs a private inherited Unix seqpacket socket"; return false;
   }
@@ -81,7 +96,7 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
 
   bool eof=false;
   const bool exchange=[&]() -> bool {
-    const uint64_t end=now_us()+30000000;
+    const uint64_t end=now_us()+uint64_t(limits.radio_seconds)*1000000;
     const uint64_t handshake_end=now_us()+5000000;
     uint64_t last_tx=0;
     unsigned actions=0;
@@ -130,7 +145,7 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
             // Keep action-only policy unchanged; bounded opt-in IPv6 data.
             if (!state->ready || f.empty() || !radio_ok() ||
                 (last_tx && now-last_tx<10000) ||
-                (is_data ? state->data_tx>=64 : actions>=300)) {
+                (is_data ? state->data_tx>=limits.data_limit : actions>=limits.action_limit)) {
               error="AWDL TX rejected by session policy"; return false;
             }
             TxRate rate; rate.kind=TxRate::Legacy; rate.mbps_x2=12;
@@ -147,6 +162,12 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
         if (!state->ready && state->filter && state->addr && state->ch) {
           state->ready=true;
           _log("P3c1 radio link v3: HELLO/filter/address/channel handshake PASS");
+          if (extended) {
+            const bool signaled=neko_signal_ready(ready_fd);
+            close(ready_fd);ready_fd=-1;
+            if (!signaled) {error="discovery readiness notification failed";return false;}
+            _log("P3c3 radio ready for discovery ("+std::to_string(limits.seconds)+"s)");
+          }
         }
       }
       if (!busy) delay_us(100);
@@ -173,7 +194,7 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
       _tx_stats.completed!=_tx_stats.submitted || state->io_error || state->dropped) {
     error="AWDL radio link did not complete cleanly"; return false;
   }
-  _log(data_mode ? "P3c2 radio link completed; IPv6 results reported by OWL and ping" :
+  _log(data_mode ? "P3c2 radio link completed; application results reported separately" :
                    "P3c1 real OWL action TX and radio link PASS; peer validation is reported by OWL");
   return true;
 }

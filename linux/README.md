@@ -530,3 +530,58 @@ fixture passed locally with test doubles for the upstream engine APIs.
 Direct GitHub clone was unavailable in the container, so the actual
 pinned engine fixture and over-air discovery must be checked on target.
 No Intel or OWL rebuild is required for this Python-only addition.
+
+### P3c3a follow-up: BlueZ wake beacon and readiness-aligned discovery
+
+At 47e3f9e the real pinned winawdl loopback fixture passed on CachyOS.
+The first over-air receiver trial submitted eight mDNS frames, parsed
+100 AWDL actions, and completed all 219 firmware TX submissions. A
+single inbound mDNS frame was held for an incomplete peer and expired;
+there were no inbound HTTPS connections. The result does not establish
+whether the sender received our announcements or whether the phone was
+one of the observed AWDL peers.
+
+Discovery-only mode now starts the HTTPS/mDNS helper after the radio
+has accepted the OWL control handshake, signaled by a private inherited
+pipe. The OWL session is 60 seconds, the application advertises for 50
+seconds, and the radio deadline is 70 seconds (90-second wrapper timeout).
+The extended budgets are 900 action and 256 data submissions, retaining
+the existing rate limit and frame/regulatory/peer gates. All other
+probe modes retain their original 20-second session and budgets.
+No changes to the channel plan or firmware, no file transfers.
+
+An optional --ble-beacon uses BlueZ LEAdvertisement1 and
+LEAdvertisingManager1 through D-Bus. It uses the same anonymous
+AirDrop wake manufacturer payload as upstream installer/airdrop-beacon.ps1
+(Apple company ID, type 5, random contact-hash fields, no real identity).
+It does not pair, scan, collect contact information, change adapter power,
+or alter existing advertisement instances. The separate regular-user
+helper registers a broadcast advertisement with a bounded 55-second
+lifetime and unregisters on normal/signal exit; D-Bus disconnect also
+removes the registration. No privileged HCI commands are used.
+This beacon is used by upstream to wake devices visible to everyone;
+whether a Samsung sender reacts to it is unverified.
+
+On Arch/CachyOS, install the optional dependencies if needed:
+
+    sudo pacman -S --needed bluez bluez-utils python-dbus python-gobject
+
+Make sure the selected Bluetooth adapter is powered on and bluetoothd
+is running. Run the read-only preflight as your regular user:
+
+    python3 -I -B linux/awdl_ble.py --check --adapter hci0
+
+Rebuild both Intel and OWL, then prepare the pinned AirDrop engine.
+Fourteen Intel/platform tests and nine OWL tests are expected.
+
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --discover-probe --ble-beacon --ble-adapter hci0
+
+Watch for BLE registration and refresh Quick Share with Apple devices
+enabled on the operator's phone. Use --discover-probe alone to compare
+the same longer session without BLE. Registration is not proof of
+over-air reception or device visibility. The BLE fixture verifies payload
+and adapter selection policy without touching hardware. The session
+policy and pipe fixture passed C/C++ Release and ASan/UBSan locally.
+BlueZ D-Bus and full integrated build remain untested in the container.
+The phone must still make a remote /Discover request for the application
+test to pass. Existing VFIO FLR and namespace cleanup protections apply.

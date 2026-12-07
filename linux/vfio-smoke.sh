@@ -73,7 +73,11 @@ printf '%s\n' vfio-pci > "$d/driver_override"
 printf '%s\n' "$bdf" > /sys/bus/pci/drivers/iwlwifi/unbind
 if [[ $(driver) != vfio-pci ]]; then printf '%s\n' "$bdf" > /sys/bus/pci/drivers/vfio-pci/bind; fi
 if [[ $active == 1 ]]; then
-  timeout --signal=TERM --kill-after=5s 45s "$probe" "$mode" "$bdf"
+  duration=45s
+  if [[ $mode == --awdl-link && ${NEKO_AWDL_LONG_DISCOVERY:-0} == 1 ]]; then
+    duration=90s
+  fi
+  timeout --signal=TERM --kill-after=5s "$duration" "$probe" "$mode" "$bdf"
 else
   "$probe" "$mode" "$bdf"
 fi
