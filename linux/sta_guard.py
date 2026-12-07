@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Read-only kernel regulatory preflight and bounded Wi-Fi recovery."""
+import os
 import re
 import subprocess
 import time
@@ -69,11 +70,25 @@ def check_channels(info, channels):
     powers = {}
     for ch in sorted(set(channels)):
         freq = channel_frequency(ch)
-        rows = re.findall(r'^\s*\*\s+' + str(freq) + r'\s+MHz\s+\[' + str(ch) +
-                          r'\]([^\r\n]*)$', info, re.MULTILINE)
+        # iw may print a zero kHz frequency offset as .0 or .000.
+        # Match exact centers only, not arbitrary fractional frequencies.
+        pattern = re.compile(r'[ \t]*\*[ \t]+' + str(freq) + r'(?:\.0+)?[ \t]+MHz[ \t]+\[' +
+                             str(ch) + r'\]([^\r\n]*)')
+        rows = set()
+        candidates = []
+        for line in info.splitlines():
+            match = pattern.fullmatch(line)
+            if match:
+                rows.add(' '.join(match[1].lower().split()))
+            if line.lstrip().startswith('*') and re.search(r'\bMHz[ \t]+\[' + str(ch) + r'\]', line):
+                candidates.append(line.strip())
         if len(rows) != 1:
-            raise RuntimeError(f'kernel has no unambiguous channel {ch} entry; no takeover')
-        flags = rows[0].lower()
+            detail = '; '.join(repr(line[:240]) for line in candidates[:6]) or 'none'
+            raise RuntimeError(f'kernel channel {ch} ({freq} MHz): {len(rows)} distinct exact entries; '
+                               f'channel-number rows: {detail}; no takeover')
+        # Duplicate identical records from a split wiphy dump are harmless.
+        # Different power/restriction records remain ambiguous and fail closed.
+        flags = next(iter(rows))
         if any(flag in flags for flag in ('disabled', 'no ir', 'no-ir', 'radar', 'no 20mhz',
                                          'no 20 mhz', 'no-20mhz', 'passive', 'indoor', 'no outdoor')):
             raise RuntimeError(f'kernel channel {ch} is restricted or requires radar handling; no takeover')
@@ -109,8 +124,9 @@ def inspect_kernel(iface, country, channels):
     if not re.fullmatch(r'phy\d+', phy):
         raise RuntimeError('cannot identify kernel Wi-Fi PHY')
     try:
-        reg = subprocess.check_output(['iw', 'reg', 'get'], text=True, timeout=5)
-        info = subprocess.check_output(['iw', 'phy', phy, 'info'], text=True, timeout=5)
+        env = {**os.environ, 'LC_ALL': 'C'}
+        reg = subprocess.check_output(['iw', 'reg', 'get'], text=True, timeout=5, env=env)
+        info = subprocess.check_output(['iw', 'phy', phy, 'info'], text=True, timeout=5, env=env)
     except FileNotFoundError as exc:
         raise RuntimeError('install iw on the Linux host for read-only preflight') from exc
     domain = check_regulatory(reg, info, phy, country, channels)

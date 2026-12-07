@@ -923,3 +923,21 @@ Preflight cannot guarantee the MCC API response or a seamless Wi-Fi
 handoff. The updated Python regression and original profile fixtures
 passed locally. No actual kernel PHY, firmware power, or station
 association was tested in the container.
+
+### P4a: tolerate exact zero-offset iw channel formatting
+
+At 2a34eae the read-only check refused channel 6 before takeover.
+The actual iw PHY info rows were not supplied, so the precise
+format mismatch is not yet established. Upstream iw info.c supports
+a fractional MHz suffix when NL80211_FREQUENCY_ATTR_OFFSET is present.
+Accept standard channel centers with a zero-only decimal suffix and
+identical duplicate records, but continue to refuse nonzero offsets,
+conflicting records and restricted channels. Run iw under LC_ALL=C.
+A failed exact match now prints the candidate channel-number rows,
+including other bands, to diagnose the next refusal without a radio
+takeover. All existing country and firmware gates remain unchanged.
+The expanded regulatory/recovery and WPA2 profile fixtures passed
+locally, including zero-offset, nonzero-offset and conflicting rows.
+No hardware was exercised.
+
+    python3 linux/sta_session.py --check --bdf 0000:c0:00.0 --reg-country VN --channel 6

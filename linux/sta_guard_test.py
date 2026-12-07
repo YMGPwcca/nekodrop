@@ -60,6 +60,23 @@ for ch in (7, 44, 52, 153, 161):
     rejects(lambda ch=ch: check_channels(INFO, [ch]))
 rejects(lambda: check_channels(INFO + '\n * 5745 MHz [149] (20.0 dBm)\n', [149]))
 rejects(lambda: check_channels(' * 5745 MHz [149]\n', [149]))
+# iw prints a fractional suffix when NL80211_FREQUENCY_ATTR_OFFSET is set.
+for suffix in ('.0', '.000'):
+    fractional = INFO.replace('2437 MHz', '2437' + suffix + ' MHz').replace('5745 MHz', '5745' + suffix + ' MHz')
+    assert check_channels(fractional, [6, 149]) == {6: 20.0, 149: 22.0}
+    assert check_regulatory(REG, fractional, 'phy0', 'VN', [6, 149]) == 'US'
+assert check_channels(INFO + '\n * 5745.000 MHz [149] (22.0 dBm)\n', [149]) == {149: 22.0}
+rejects(lambda: check_channels(INFO.replace('2437 MHz', '2437.5 MHz'), [6]))
+rejects(lambda: check_channels(INFO.replace('2437 MHz', '2437.001 MHz'), [6]))
+rejects(lambda: check_channels(INFO.replace('2437 MHz [6]', '2437 MHz [7]'), [6]))
+rejects(lambda: check_channels(INFO + '\n * 5745.0 MHz [149] (22.0 dBm) (no IR)\n', [149]))
+rejects(lambda: check_channels(INFO.replace('2437 MHz [6] (20.0 dBm)', '2437.0 MHz [6] (20.0 dBm) (disabled)'), [6]))
+try:
+    check_channels(INFO.replace('2437 MHz', '2437.5 MHz'), [6])
+except RuntimeError as exc:
+    assert '0 distinct exact entries' in str(exc) and '2437.5 MHz [6]' in str(exc)
+else:
+    raise AssertionError('nonzero offset accepted')
 
 # Simulate PCI interface appearing before NM, then being renamed and a
 # disconnected profile being activated. Verify gateway, not just binding.
