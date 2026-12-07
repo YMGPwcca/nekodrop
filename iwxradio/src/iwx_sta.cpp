@@ -16,6 +16,7 @@
 #include "plat.h"
 
 #include <cstring>
+#include <cerrno>
 
 #include "iwxreg.h"
 #include "sta_tx_policy.h"

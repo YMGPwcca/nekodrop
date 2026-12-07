@@ -101,3 +101,29 @@ from the pinned ForbiddenItlwm dependency (no system firmware changes):
 The script checks both Git blob IDs and refuses to overwrite mismatching files.
 The files are stored only under the build directory by default. It requires
 curl and git; it has not downloaded or loaded firmware on any test device yet.
+
+## P2a: compile the Intel core and prepare real upstream rings
+
+Opt in to the new target (the P0/P1 targets still work without this option):
+
+    cmake -S linux -B build-linux-p0 -DCMAKE_BUILD_TYPE=Release -DNEKO_BUILD_IWX_CORE=ON
+    cmake --build build-linux-p0 -j
+    ctest --test-dir build-linux-p0 --output-on-failure
+    ./build-linux-p0/neko_iwx_prepare --firmware-check
+
+This compiles iwx.cpp, iwx_sta.cpp, iwx_scan.cpp, fw.cpp, rx_reorder.cpp and
+wpa3.cpp, runs the existing upstream offline tests, and parses the pinned
+firmware via the actual upstream parser. The core is not a runnable radio
+daemon yet. The optional next test exercises the upstream identify() and
+alloc_rings() methods with a real isolated AX210 VFIO device. From the
+repository root, local console only, after all tests and firmware-check pass:
+
+    sudo bash linux/vfio-smoke.sh --accept-wifi-disconnect 0000:c0:00.0 ./build-linux-p0/neko_iwx_prepare
+
+The probe checks the pinned firmware, reads hardware IDs, maps a bounded
+64 MiB IOVA arena and prepares the actual command/RX/AWDL/STA TX descriptors.
+PCI bus mastering stays disabled and RegProxy still rejects all MMIO writes.
+No firmware is started; no radio frames are sent or received. The complete
+core build and the physical ring preparation require validation on the
+target system. If any stage fails, collect the exact compiler/probe output
+and do not attempt a firmware boot until the failure is resolved.

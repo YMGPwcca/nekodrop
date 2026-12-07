@@ -7,6 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#ifdef __linux__
+#include <endian.h>
+#include <sys/param.h>
+#endif
 
 #if defined(__clang__) || defined(__GNUC__)
 #define __packed __attribute__((packed))
@@ -44,12 +48,14 @@ typedef uint16_t u_int16_t;
 typedef uint32_t u_int32_t;
 typedef uint64_t u_int64_t;
 
+#ifndef __linux__
 #define htole16(x) ((uint16_t)(x))
 #define htole32(x) ((uint32_t)(x))
 #define htole64(x) ((uint64_t)(x))
 #define le16toh(x) ((uint16_t)(x))
 #define le32toh(x) ((uint32_t)(x))
 #define le64toh(x) ((uint64_t)(x))
+#endif
 #define letoh16 le16toh
 #define letoh32 le32toh
 #define letoh64 le64toh
@@ -71,11 +77,19 @@ static inline uint32_t le32_to_cpup(const uint32_t *p) { return *p; }
 #define PAGE_SIZE 4096
 #endif
 
+#ifndef offsetofend
 #define offsetofend(type, member)                                              \
   (offsetof(type, member) + sizeof(((type *)0)->member))
+#endif
+#ifndef nitems
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+#ifndef howmany
 #define howmany(x, y) (((x) + ((y)-1)) / (y))
+#endif
+#ifndef roundup
 #define roundup(x, y) ((((x) + ((y)-1)) / (y)) * (y))
+#endif
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif

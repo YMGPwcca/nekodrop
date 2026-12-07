@@ -44,3 +44,31 @@ target_compile_options(neko_vfio_adapter_probe PRIVATE -Wall -Wextra -Wpedantic 
 if(BUILD_TESTING)
   add_test(NAME linux_vfio_adapter_fixture COMMAND neko_vfio_adapter_probe --self-test)
 endif()
+
+# P2a: opt-in compile/link of the actual upstream Intel core and selftests.
+# The Linux VFIO backend remains read-only; no hardware startup is enabled.
+option(NEKO_BUILD_IWX_CORE "Build experimental Linux Intel radio core" OFF)
+if(NEKO_BUILD_IWX_CORE)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    message(FATAL_ERROR "Intel core port currently requires x86-64")
+  endif()
+  add_library(neko_iwx_core STATIC
+    ../iwxradio/src/iwx.cpp
+    ../iwxradio/src/iwx_sta.cpp
+    ../iwxradio/src/iwx_scan.cpp
+    ../iwxradio/src/fw.cpp
+    ../iwxradio/src/rx_reorder.cpp
+    ../iwxradio/src/wpa3.cpp)
+  target_include_directories(neko_iwx_core PUBLIC ../iwxradio/src)
+  target_compile_options(neko_iwx_core PRIVATE -Wall -Wextra -Wno-address-of-packed-member)
+  target_link_libraries(neko_iwx_core PUBLIC neko_linux_vfio neko_linux_platform)
+  add_executable(neko_iwx_prepare iwx_prepare.cpp)
+  target_link_libraries(neko_iwx_prepare PRIVATE neko_iwx_core)
+  if(BUILD_TESTING)
+    add_executable(neko_iwx_upstream_selftest ../iwxradio/tests/selftest.cpp)
+    target_link_libraries(neko_iwx_upstream_selftest PRIVATE neko_iwx_core)
+    target_compile_options(neko_iwx_upstream_selftest PRIVATE -Wno-address-of-packed-member)
+    add_test(NAME linux_iwx_core_link COMMAND neko_iwx_prepare --self-test)
+    add_test(NAME linux_iwx_upstream_selftest COMMAND neko_iwx_upstream_selftest)
+  endif()
+endif()

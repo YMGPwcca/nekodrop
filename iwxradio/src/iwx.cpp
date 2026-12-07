@@ -15,7 +15,12 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cerrno>
+#ifdef __linux__
+#include <immintrin.h>
+#else
 #include <intrin.h>
+#endif
 
 #include "iwxreg.h"
 #include "iwx_channel.h"
@@ -339,6 +344,10 @@ bool IwxDevice::alloc_rings(std::string &error) {
       need.push_back(kPnvmPagesMax);
     }
   }
+#ifdef __linux__
+  // Separator TLVs have no payload; they do not require an IOVA allocation.
+  need.erase(std::remove(need.begin(), need.end(), size_t{0}), need.end());
+#endif
   const auto report = [&](const char *what) {
     _log(std::string("DMA: ") + what + " " + std::to_string(_dma.pages_locked()) + " pages, longest physical run " +
          std::to_string(_dma.longest_run()) + " pages, " + std::to_string(_dma.runs_of(8)) + " runs of 8+; " +
@@ -808,19 +817,31 @@ bool IwxDevice::load_firmware(std::string &error) {
     error = "firmware has more sections than the context info holds";
     return false;
   }
-  const auto place = [&](const FwSection &sec, uint64_t &slot) {
+  // Return the IOVA by value: GCC cannot bind packed uint64_t members
+  // to non-const references. Device address zero is never allocated.
+  const auto place = [&](const FwSection &sec) -> uint64_t {
     DmaBuf b = _dma.alloc(sec.len, 4096);
-    if (!b) return false;
+    if (!b) return 0;
     std::memcpy(b.va, sec.data, sec.len);
-    slot = htole64(b.pa);
     _fw_sections.push_back(b);
-    return true;
+    return htole64(b.pa);
   };
   bool placed = true;
-  for (size_t i = 0; placed && i < lmac; i++) placed = place(secs[i], dram->lmac_img[i]);
-  for (size_t i = 0; placed && i < umac; i++) placed = place(secs[lmac + 1 + i], dram->umac_img[i]);
-  for (size_t i = 0; placed && i < paging; i++)
-    placed = place(secs[lmac + umac + 2 + i], dram->virtual_img[i]);
+  for (size_t i = 0; placed && i < lmac; i++) {
+    const auto addr = place(secs[i]);
+    dram->lmac_img[i] = addr;
+    placed = addr != 0;
+  }
+  for (size_t i = 0; placed && i < umac; i++) {
+    const auto addr = place(secs[lmac + 1 + i]);
+    dram->umac_img[i] = addr;
+    placed = addr != 0;
+  }
+  for (size_t i = 0; placed && i < paging; i++) {
+    const auto addr = place(secs[lmac + umac + 2 + i]);
+    dram->virtual_img[i] = addr;
+    placed = addr != 0;
+  }
   if (gen3() && placed) {
     if (!_fw.iml || !_fw.iml_len) {
       error = "the AX210-family firmware has no image loader (IML)";
@@ -843,7 +864,12 @@ bool IwxDevice::load_firmware(std::string &error) {
     size_t pnvm_len = _fw.pnvm_len;
     if (!pnvm_data && !_card.pnvm.empty()) {
       std::string path = _opt.firmware_dir, err;
-      if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
+      // Preserve the Windows firmware path; Linux uses native separators.
+#ifdef __linux__
+  if (!path.empty() && path.back() != '/') path += '/';
+#else
+  if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
+#endif
       if (!plat_read_file(path + _card.pnvm, _pnvm_raw, err)) {
         _log("PNVM: " + err);
         _pnvm_raw.clear();
@@ -1316,12 +1342,86 @@ bool IwxDevice::run_init_sequence(std::string &error) {
   return true;
 }
 
+#ifdef __linux__
+// P2a: exercise the real upstream identification, firmware parser and RX/TX
+// ring allocator. No NIC start, device DMA, firmware load or radio operations.
+bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmware_dir,
+                              std::string &error) {
+  if (_proxy.is_open() || !_rx_bufs.empty() || !_fw.raw.empty()) {
+    error = "use a fresh IwxDevice for the Linux preparation probe";
+    return false;
+  }
+  _opt = Options{};
+  _opt.firmware_dir = firmware_dir;
+  if (!_proxy.open_bdf(bdf, error)) return false;
+  const auto prepare = [&]() -> bool {
+    if (!identify(error)) return false;
+    if (_proxy.failed() || _proxy.device() != 0x2725 || !gen3() || bz() ||
+        _fw_name != "iwlwifi-ty-a0-gf-a0-68.ucode" ||
+        _card.pnvm != "iwlwifi-ty-a0-gf-a0.pnvm") {
+      error = "unexpected AX210 identity/firmware selection";
+      return false;
+    }
+    std::string path = firmware_dir;
+    if (!path.empty() && path.back() != '/') path += '/';
+    if (!_fw.load(path + _fw_name, error)) return false;
+    if (!_fw.iml || !_fw.iml_len) {
+      error = "AX210 firmware has no IML";
+      return false;
+    }
+    if (!plat_read_file(path + _card.pnvm, _pnvm_raw, error)) return false;
+    if (_pnvm_raw.empty()) { error = "empty PNVM"; return false; }
+    if (!_dma.attach(_proxy, error) || !alloc_rings(error)) return false;
+    // alloc_rings only constructs CPU-side ring descriptors. Verify that
+    // every RX descriptor carries its allocated IOVA, not a host address.
+    if (_rx_bufs.size() != IWX_RX_MQ_RING_COUNT || !_rx_free || !_rx_used ||
+        !_rx_stat || !_cmdq.desc || !_dataq.desc || !_staq.desc) {
+      error = "incomplete upstream rings";
+      return false;
+    }
+    const auto *descs = reinterpret_cast<const iwx_rx_transfer_desc *>(_rx_free.va);
+    for (size_t i = 0; i < _rx_bufs.size(); ++i) {
+      if (!_rx_bufs[i] || !_rx_bufs[i].pa ||
+          le64toh(descs[i].addr) != _rx_bufs[i].pa || le16toh(descs[i].rbid) != i) {
+        error = "upstream RX descriptor does not match its DMA allocation";
+        return false;
+      }
+    }
+    if (_proxy.failed()) { error = "unexpected register operation during prepare"; return false; }
+    _log("P2a prepared " + std::to_string(_rx_bufs.size()) + " RX buffers, " +
+         std::to_string(_cmdq.count) + " command entries, " +
+         std::to_string(_dataq.count) + " AWDL TX entries, " +
+         std::to_string(_staq.count) + " STA TX entries");
+    _log("Firmware parsed: " + _fw.version + ", " +
+         std::to_string(_fw.regular.size()) + " runtime TLVs, " +
+         std::to_string(_fw.iml_len) + " IML bytes, " +
+         std::to_string(_pnvm_raw.size()) + " PNVM bytes");
+    _log("IOVA pages used: " + std::to_string(_dma.pages_used()) + "/" +
+         std::to_string(_dma.pages_locked()));
+    return true;
+  };
+  const bool ok = prepare();
+  // In this phase PCI bus mastering is off throughout. Close the proxy
+  // before the DMA arena can be destroyed. No upstream start/stop needed.
+  if (!_proxy.close_linux()) {
+    error = "VFIO cleanup failed";
+    return false;
+  }
+  return ok;
+}
+#endif
+
 bool IwxDevice::open(const Options &options, std::string &error) {
   _opt = options;
   if (!_proxy.open(error)) return false;
   if (!identify(error)) return false;
   std::string path = _opt.firmware_dir;
+  // Preserve the Windows firmware path; Linux uses native separators.
+#ifdef __linux__
+  if (!path.empty() && path.back() != '/') path += '/';
+#else
   if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
+#endif
   if (!_fw.load(path + _fw_name, error)) return false;
   if (!alloc_rings(error)) return false;
   if (!start_hw()) {
