@@ -114,14 +114,94 @@ impl Trial {
 }
 impl Drop for Trial { fn drop(&mut self) { let _ = self.cleanup(); } }
 
-fn unmanage_go() -> io::Result<()> {
+// NetworkManager does not necessarily export an NMDevice for an externally
+// created P2P-GO or monitor. A successful list with no matching device is
+// different from a failed query, and from a registered managed device.
+fn parse_nm_state<'a>(listing: &'a str, name: &str) -> io::Result<Option<&'a str>> {
+    let mut found = None;
+    for line in listing.lines() {
+        let Some((device, state)) = line.split_once(':') else {
+            return Err(err("unexpected nmcli device status format"));
+        };
+        if device == name {
+            if found.is_some() || state.is_empty() {
+                return Err(err(format!("ambiguous NetworkManager state for {name}")));
+            }
+            found = Some(state);
+        }
+    }
+    Ok(found)
+}
+
+fn nm_state(name: &str) -> io::Result<Option<String>> {
+    let out = Command::new("nmcli")
+        .args(["--wait", "3", "--terse", "--escape", "no", "--fields", "DEVICE,STATE", "device", "status"])
+        .env("LC_ALL", "C").output()?;
+    if !out.status.success() {
+        return Err(err(format!("nmcli device status failed ({}): {}",
+            out.status, String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    let listing = String::from_utf8(out.stdout).map_err(|_| err("invalid nmcli device status output"))?;
+    Ok(parse_nm_state(&listing, name)?.map(str::to_owned))
+}
+
+fn verify_radio_iface(trial: &Trial, sta: &Sta, name: &str) -> io::Result<()> {
+    let expected_type = match name {
+        GO => "P2P-GO",
+        MON => "monitor",
+        _ => return Err(err("not a dedicated trial radio interface")),
+    };
+    let expected_index = trial.owned.iter().find(|(n, _)| *n == name).map(|(_, i)| *i)
+        .ok_or_else(|| err(format!("{name} is not owned by this trial")))?;
+    if System.index(name) != Some(expected_index) ||
+        System.phy(name).as_deref() != Some(sta.phy.as_str()) ||
+        System.iface_type(name).as_deref() != Some(expected_type) {
+        return Err(err(format!("{name} identity or interface type changed")));
+    }
+    Ok(())
+}
+
+fn release_radio(trial: &Trial, sta: &Sta, name: &str) -> io::Result<()> {
+    let mut absent = 0;
+    let mut last = String::new();
     for _ in 0..8 {
-        if Command::new("nmcli").args(["--wait", "3", "device", "set", GO, "managed", "no"]).output()?.status.success() {
-            return Ok(());
+        verify_radio_iface(trial, sta, name)?;
+        match nm_state(name)?.as_deref() {
+            Some("unmanaged") => {
+                println!("P4 kernel NM: {name} unmanaged");
+                return Ok(());
+            }
+            None => {
+                absent += 1;
+                // Allow discovery time; a single absent snapshot is not enough.
+                if absent >= 4 {
+                    verify_radio_iface(trial, sta, name)?;
+                    println!("P4 kernel NM: {name} present in kernel, not exported by NetworkManager");
+                    return Ok(());
+                }
+            }
+            Some(state) => {
+                absent = 0;
+                verify_radio_iface(trial, sta, name)?;
+                let out = Command::new("nmcli").args(["--wait", "3", "device", "set", name, "managed", "no"])
+                    .env("LC_ALL", "C").output()?;
+                last = format!("state={state}, {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+                if !out.status.success() && out.status.code() != Some(10) {
+                    return Err(err(format!("NetworkManager release failed for {name}: {last}")));
+                }
+            }
         }
         sleep(Duration::from_millis(250));
     }
-    Err(err("NetworkManager did not release new GO"))
+    Err(err(format!("NetworkManager release not confirmed for {name}: {last}")))
+}
+
+fn check_radio_nm(trial: &Trial, sta: &Sta, name: &str) -> io::Result<()> {
+    verify_radio_iface(trial, sta, name)?;
+    match nm_state(name)?.as_deref() {
+        None | Some("unmanaged") => Ok(()),
+        Some(state) => Err(err(format!("NetworkManager now owns {name} (state={state}); stop trial"))),
+    }
 }
 
 fn run(sta: &Sta, target: Option<MacAddr>, signals: &SignalFd, trial: &mut Trial) -> Result<(), Box<dyn std::error::Error>> {
@@ -134,20 +214,26 @@ fn run(sta: &Sta, target: Option<MacAddr>, signals: &SignalFd, trial: &mut Trial
     let mac = MacAddr(bytes);
     sta.check()?;
     trial.add(&sta.phy, GO, Kind::P2pGo)?;
-    unmanage_go()?;
+    release_radio(trial, sta, GO)?;
+    sta.check()?;
     System.sysctl(&format!("net/ipv6/conf/{GO}/disable_ipv6"), "1")?;
     System.set_mac(GO, mac)?;
     System.set_up(GO, true)?;
+    check_radio_nm(trial, sta, GO)?;
     sta.check()?;
     if signals.read_signal()?.is_some() { return Err(err("interrupted").into()); }
     System.start_go(GO, FREQ, mac)?;
+    check_radio_nm(trial, sta, GO)?;
     if System.link_freq(GO) != Some(FREQ) { return Err(err("GO did not confirm channel 6").into()); }
     sta.check()?;
     println!("P4 kernel GO PASS: STA {} MHz + GO {} MHz", sta.freq, FREQ);
     trial.add(&sta.phy, MON, Kind::Monitor { active: false })?;
-    System.set_managed(MON, false);
+    release_radio(trial, sta, MON)?;
+    sta.check()?;
     System.set_mac(MON, mac)?;
     System.set_up(MON, true)?;
+    check_radio_nm(trial, sta, GO)?;
+    check_radio_nm(trial, sta, MON)?;
     sta.check()?;
     if signals.read_signal()?.is_some() { return Err(err("interrupted").into()); }
     // Same fixed-channel native AWDL path as Owly concurrent mode. No peer echo,
@@ -159,6 +245,8 @@ fn run(sta: &Sta, target: Option<MacAddr>, signals: &SignalFd, trial: &mut Trial
     let node = Native::start(MON, TAP, cfg, tx)?;
     let failed = node.failed();
     trial.node = Some(node);
+    check_radio_nm(trial, sta, GO)?;
+    check_radio_nm(trial, sta, MON)?;
     sta.check()?;
     println!("P4 kernel AWDL ready: {TAP}; no application receiver; 45s trial");
     let start = Instant::now();
@@ -171,6 +259,8 @@ fn run(sta: &Sta, target: Option<MacAddr>, signals: &SignalFd, trial: &mut Trial
             !System.exists(TAP) || System.link_freq(GO) != Some(FREQ) {
             return Err(err("native AWDL link failed").into());
         }
+        check_radio_nm(trial, sta, GO)?;
+        check_radio_nm(trial, sta, MON)?;
         sta.check()?;
         checks += 1;
         {
@@ -226,4 +316,16 @@ fn bdf_validation() {
     for bad in ["../c0:00.0", "0000:c0:00.8", "0000:xx:00.0", "0000:c0:00.0/", ""] {
         assert!(!valid_bdf(bad));
     }
+}
+
+#[test]
+fn nm_device_listing_distinguishes_absent_unmanaged_and_managed() {
+    let listing = "wlan18:connected\np2p-dev-wlan18:disconnected\nnekogo0:unmanaged\nnekogo01:connected\n";
+    assert_eq!(parse_nm_state(listing, GO).unwrap(), Some("unmanaged"));
+    assert_eq!(parse_nm_state(listing, MON).unwrap(), None);
+    assert_eq!(parse_nm_state(listing, "wlan18").unwrap(), Some("connected"));
+    assert_eq!(parse_nm_state("nekogo01:connected\n", GO).unwrap(), None);
+    assert!(parse_nm_state("nekogo0:unmanaged\nnekogo0:connected\n", GO).is_err());
+    assert!(parse_nm_state("nekogo0:\n", GO).is_err());
+    assert!(parse_nm_state("unexpected output", GO).is_err());
 }
