@@ -9,6 +9,7 @@
 #include "awdl_ipv6.h"
 #include "awdl_session.h"
 #include "awdl_discovery_policy.h"
+#include "linux_mcc_policy.h"
 #include "wifi_sta.h"
 #include "coex_plan.h"
 #include <fcntl.h>
@@ -125,9 +126,15 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     std::string got;
     _log("P4 requesting declared country through firmware MCC API: "+std::string(expected_country));
     if (!nic_lock()) {error="MCC request lock failed";return false;}
-    const int err=update_mcc(std::string(expected_country),IWX_MCC_SOURCE_MCC_API,&got);
+    int err=update_mcc(std::string(expected_country),IWX_MCC_SOURCE_MCC_API,&got);
+    if (neko::mcc::may_refresh(err)) {
+      // A refusal can also withdraw an old authorization. Ask the
+      // firmware for its current complete profile; never restore a cache.
+      _log("P4 MCC request refused; query current firmware profile");
+      err=update_mcc("ZZ",IWX_MCC_SOURCE_GET_CURRENT,&got);
+    }
     nic_unlock();
-    if (err) {error="firmware MCC API request failed";return false;}
+    if (err) {error="firmware MCC request/current-profile query failed; no TX";return false;}
     if (got!=expected_country)
       _log("P4 MCC API did not establish declared country; try passive scan, still no TX");
   }
@@ -145,7 +152,10 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
         if (neko_channel_valid(channel_flags(c))) scan.push_back(c);
     }
     _log("AWDL/STA regulatory preflight: requesting firmware passive scan");
-    if (scan.empty() || !umac_scan(scan.data(),scan.size(),nullptr,0,hw_address().data())) {
+    if (scan.empty()) {
+      error="no valid channels in current firmware profile; no AWDL/STA TX";return false;
+    }
+    if (!umac_scan(scan.data(),scan.size(),nullptr,0,hw_address().data())) {
       error="passive regulatory scan could not start; no AWDL TX";return false;
     }
     const uint64_t deadline=now_us()+5000000;
@@ -252,7 +262,8 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
       }
       bool busy=poll()>0;
       // Honor later firmware regulatory notices before accepting more TX.
-      if (answer_country_notice(nullptr) && !radio_ok()) {
+      answer_country_notice(nullptr);
+      if (!radio_ok()) {
         error="firmware withdrew AWDL/STA channel authorization";return false;
       }
       if (station) {

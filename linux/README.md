@@ -941,3 +941,39 @@ locally, including zero-offset, nonzero-offset and conflicting rows.
 No hardware was exercised.
 
     python3 linux/sta_session.py --check --bdf 0000:c0:00.0 --reg-country VN --channel 6
+
+### P4a: denied MCC reply is not a channel profile
+
+At ae390b1 all 18 tests and the read-only VN/US preflight passed
+on the target. The MCC API request for VN then returned status 4
+(ILLEGAL), country 00, and zero channel entries. The Linux port
+cleared its channel flags and incorrectly reported a successful
+profile update. The subsequent passive scan had no eligible channels.
+Recovery FLR, iwlwifi binding, original NM profile and gateway
+restoration all succeeded (netdev renamed wlan17).
+
+Linux MCC handling now invalidates cached authorization before the
+request and validates response bounds, status, country and nonempty
+channel count before accepting any new map. NEW/SAME with a complete
+map are accepted. Refusals are distinguished from malformed/transport
+errors; the concurrent MCC preflight queries GET_CURRENT once after
+a refusal and only a fresh, valid response can populate channel flags.
+A later failed MCC notification is checked before any further STA
+or AWDL submissions even when the notification handler returns false.
+The Windows path is unchanged. No previous channel flags are restored
+on error; firmware ACTIVE/VALID and actual-country gates remain.
+
+Do not assume this fixes the firmware's refusal of VN. In particular,
+do not repeatedly disconnect a working channel 149 connection just
+to retry the same refused MCC. Validate P4 association and DHCP first
+with a normal 2.4 GHz WPA2/DHCP connection if available. An existing
+2.4 GHz BSSID of the current SSID can be selected in NetworkManager
+without permanently changing the router or disabling band steering.
+That is a temporary network handoff, not seamless connectivity.
+A valid 5 GHz solution still requires verified userspace regulatory
+enforcement (including power) or a matching firmware profile.
+
+The standalone MCC reply policy regression passed locally in C++20
+Release and ASan/UBSan; the full integrated target build and actual
+GET_CURRENT response after a denial still require hardware testing.
+Expect 19 Linux tests after rebuilding.

@@ -29,6 +29,7 @@
 #include "linux_radio_probe.h"
 #include "linux_tx_probe.h"
 #include "awdl_discovery_policy.h"
+#include "linux_mcc_policy.h"
 #include "crypto.h"
 #endif
 
@@ -1981,6 +1982,13 @@ int IwxDevice::nvm_get() {
 }
 
 int IwxDevice::update_mcc(const std::string &alpha2, int source, std::string *got) {
+#ifdef __linux__
+  // While the profile is changing, nothing may rely on the previous
+  // authorization. A denied or malformed reply is not a channel map.
+  std::fill(std::begin(_chan_flags), std::end(_chan_flags), 0u);
+  _current_mcc.clear();
+  if (got) got->clear();
+#endif
   iwx_mcc_update_cmd cmd{};
   const char c0 = alpha2.size() > 0 ? alpha2[0] : 'Z', c1 = alpha2.size() > 1 ? alpha2[1] : 'Z';
   cmd.mcc = htole16(static_cast<uint16_t>(c0 << 8 | c1));
@@ -1993,9 +2001,15 @@ int IwxDevice::update_mcc(const std::string &alpha2, int source, std::string *go
   std::vector<uint8_t> resp;
   const int err = send_cmd(IWX_MCC_UPDATE_CMD, &cmd, sizeof(cmd), true, &resp);
   if (err) return err;
+#ifdef __linux__
+  if (resp.size() < offsetof(iwx_rx_packet, data)) return EPROTO;
+#endif
   const auto *pkt = reinterpret_cast<const iwx_rx_packet *>(resp.data());
   if (pkt->hdr.group_id & IWX_CMD_FAILED_MSK) return EIO;
   const size_t plen = iwx_rx_packet_payload_len(pkt);
+#ifdef __linux__
+  if (plen > resp.size() - offsetof(iwx_rx_packet, data)) return EPROTO;
+#endif
   const uint8_t mcc_notif_ver = _fw.notif_version(IWX_LONG_GROUP, IWX_MCC_UPDATE_CMD);
   const bool v8 = mld_path() && mcc_notif_ver != IWX_FW_CMD_VER_UNKNOWN && mcc_notif_ver >= 8;
   uint32_t status = 0, n = 0;
@@ -2006,7 +2020,11 @@ int IwxDevice::update_mcc(const std::string &alpha2, int source, std::string *go
     if (plen < sizeof(iwx_mcc_update_resp_v8)) return EIO;
     const auto *r = reinterpret_cast<const iwx_mcc_update_resp_v8 *>(pkt->data);
     n = le32toh(r->n_channels);
+#ifdef __linux__
+    if (!neko::mcc::profile_size(plen, sizeof(*r), n)) return EPROTO;
+#else
     if (plen != sizeof(*r) + n * sizeof(uint32_t)) return EIO;
+#endif
     status = le32toh(r->status);
     mcc = le16toh(r->mcc);
     resp_source = r->source_id;
@@ -2015,22 +2033,31 @@ int IwxDevice::update_mcc(const std::string &alpha2, int source, std::string *go
     if (plen < sizeof(iwx_mcc_update_resp)) return EIO;
     const auto *r = reinterpret_cast<const iwx_mcc_update_resp *>(pkt->data);
     n = le32toh(r->n_channels);
+#ifdef __linux__
+    if (!neko::mcc::profile_size(plen, sizeof(*r), n)) return EPROTO;
+#else
     if (plen != sizeof(*r) + n * sizeof(uint32_t)) return EIO;
+#endif
     status = le32toh(r->status);
     mcc = le16toh(r->mcc);
     resp_source = r->source_id;
     channels = r->channels;
   }
   const std::string domain{char(mcc >> 8), char(mcc & 0xff)};
-  if (got) *got = domain;
-  _current_mcc = domain; /* what the firmware holds now, refused or not (current_country) */
   std::string summary = "regulatory: asked " + alpha2 + " (source " + std::to_string(cmd.source_id) +
                         "), firmware says " + domain + " (source " + std::to_string(resp_source) +
                         ", status " + std::to_string(status) + "):";
 #ifdef __linux__
-  // Discard stale flags when a new regulatory reply arrives.
-  std::fill(std::begin(_chan_flags), std::end(_chan_flags), 0u);
+  static_assert(IWX_MCC_RESP_NEW_CHAN_PROFILE == 0 && IWX_MCC_RESP_SAME_CHAN_PROFILE == 1 &&
+                IWX_MCC_RESP_ILLEGAL == 4 && IWX_MCC_RESP_LOW_PRIORITY == 5);
+  const int profile_err = neko::mcc::profile_error(status, n, domain);
+  if (profile_err) {
+    _log(summary + " channels=" + std::to_string(n) + "; no valid profile");
+    return profile_err;
+  }
 #endif
+  if (got) *got = domain;
+  _current_mcc = domain;
   for (uint32_t i = 0; i < n && i < nitems(kNvmChannels); i++) {
     const uint8_t ch = kNvmChannels[i];
     const uint32_t flags = le32toh(channels[i]);
