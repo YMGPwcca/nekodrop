@@ -1080,3 +1080,67 @@ The standalone inventory/handoff-policy fixture passed locally.
 The full target CTest suite and actual iw output are not verified
 in the container. Expect 21 Linux tests if rebuilding, but no build
 or sudo is needed to run the new inventory.
+
+### P4b: actual kernel-native concurrent link trial
+
+The operator's AX210 kernel inventory at bb7f542 reported managed,
+P2P-GO, P2P-device and software monitor, with one managed plus one
+P2P client/GO plus one P2P-device across two channels. The STA is
+currently on 5745 MHz (channel 149). This makes the kernel concurrent
+path worth testing without taking the PCI device away from iwlwifi.
+
+The new MIT-licensed Rust example uses the pinned Owly 9d4b0fe
+owly-radio library's System/nl80211 start_go and Native AWDL driver
+directly, following the concurrent setup in its injection backend.
+It does not use Owly's mode selection or exclusive fallback, patch the
+kernel, unload a module, scan, reset PCI, change regulatory domains,
+extract Wi-Fi credentials or write the existing managed connection.
+It checks the exact AX210 PCI device and kernel combination, including
+the P2P-device slot where supported, and the allowed channel 6.
+
+It creates dedicated nekogo0 and nekomon0 interfaces with a new local
+MAC, starts an HT20 GO at 2437 MHz, and starts Owly's actual fixed
+AWDL link and nonpersistent nekoawdl0 TAP. It does not provide an AP
+authenticator or DHCP server. It refuses existing interface names;
+cleanup deletes only GO/monitor instances it created, checking their
+ifindices. The private build's Native TAP creation uses IFF_TUN_EXCL,
+disables RA/autoconfiguration/forwarding on the new TAP before link-up
+and requires NetworkManager to release it. No system Owly config or
+service is installed. The native node advertises NekoDrop-Linux, uses
+RSSI -85, and disables periodic peer echoes. Only aggregate valid peer
+counts and optional matching own-peer presence are printed, not names.
+There is no HTTPS receiver or file acceptance in this first kernel
+link trial; the TAP is in the host network namespace.
+
+The existing STA's ifindex, PHY, driver, BSSID, NM profile, frequency
+and bound gateway reachability must remain intact at every setup
+stage, once per sampling loop for 45 seconds, and after cleanup.
+Failure stops instead of reconnecting or switching to exclusive.
+SIGINT/SIGTERM/SIGHUP request cleanup through signalfd; a hard kill
+or firmware/driver failure may require manual inspection of the
+temporary interfaces. This is not a guarantee against firmware
+crashes or transient Wi-Fi loss between samples. No driver handoff
+is intended or performed.
+
+Build as a normal user (Rust 1.88+, git, cargo dependencies):
+
+    bash linux/prepare-kernel-owly.sh
+
+The script archives the clean pinned Owly source into a disposable
+build tree, applies the narrowly scoped TAP patch and builds only the
+example, with the new BDF test and upstream concurrent setup test.
+Then, from a local console:
+
+    sudo ./build-linux-p0/owly-kernel-target/release/examples/neko_kernel_coex 0000:c0:00.0
+
+Optionally append the current unicast MAC of the operator's own
+AWDL test device. Expect P4 kernel GO PASS, P4 kernel AWDL ready,
+periodic continuity/peer counts, and P4 kernel concurrent Wi-Fi
+continuity PASS. A zero peer count is not proof of working AirDrop.
+The old VFIO launcher is not involved. If the GO/monitor/firmware
+fails, stop and inspect the error, do not retry exclusive mode.
+
+Locally verified shell syntax and the TAP patch regression only.
+The container has no Rust toolchain, cannot clone GitHub via git,
+and has no target NIC, so the Rust compilation, upstream test and
+hardware behavior must be confirmed on the operator's machine.
