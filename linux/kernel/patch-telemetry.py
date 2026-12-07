@@ -81,6 +81,57 @@ DRIVER = [
     ]
 ]
 
+CHANNEL_STATUS = [
+    [
+        "        let name = tap.to_string();\n        let diagnostics = Arc::new(TrialCounters::default());",
+        "        let name = tap.to_string();\n        let expected_freq = if strict_rx_channel {\n            match cfg.radio.channel.0 {\n                6 => Some(2437), 44 => Some(5220), 149 => Some(5745),\n                _ => return Err(io::Error::other(\"unsupported strict AWDL channel\")),\n            }\n        } else { None };\n        let diagnostics = Arc::new(TrialCounters::default());"
+    ],
+    [
+        "        Self::start_in_netns(monitor, tap, cfg, peers, None)",
+        "        Self::start_in_netns(monitor, tap, cfg, peers, None, false)"
+    ],
+    [
+        "        peers: watch::Sender<Vec<PeerInfo>>, namespace: Option<&std::fs::File>,\n    ) -> io::Result<Native> {",
+        "        peers: watch::Sender<Vec<PeerInfo>>, namespace: Option<&std::fs::File>,\n        strict_rx_channel: bool,\n    ) -> io::Result<Native> {"
+    ],
+    [
+        "                    mac,\n                    diagnostics: Arc::clone(&worker_diagnostics),",
+        "                    mac,\n                    expected_freq,\n                    diagnostics: Arc::clone(&worker_diagnostics),"
+    ],
+    [
+        "    mac: MacAddr,\n    diagnostics: Arc<TrialCounters>,\n}",
+        "    mac: MacAddr,\n    expected_freq: Option<u16>,\n    diagnostics: Arc<TrialCounters>,\n}"
+    ],
+    [
+        "    rx_data_for_us: AtomicU64,",
+        "    rx_data_for_us: AtomicU64,\n    rx_off_channel_ignored: AtomicU64,\n    rx_unknown_channel_ignored: AtomicU64,\n    own_action_status: AtomicU64,\n    own_group_status: AtomicU64,\n    own_unicast_status: AtomicU64,\n    own_status_fail_flag: AtomicU64,\n    own_status_freq: [AtomicU64; 5],"
+    ],
+    [
+        "// Count only direct IPv6/UDP headers",
+        "// Radiotap TX_FLAGS (field 15) in the initial standard namespace.\n// A monitor TX status arrives via netif_rx rather than PACKET_OUTGOING.\n// It is only a driver/kernel report, not proof of reception by another radio.\nfn tx_status_flags(raw: &[u8]) -> Option<u16> {\n    if raw.len() < 8 || raw[0] != 0 { return None; }\n    let len = u16::from_le_bytes([raw[2], raw[3]]) as usize;\n    let h = raw.get(..len)?;\n    let word = |i: usize| Some(u32::from_le_bytes(h.get(i..i+4)?.try_into().ok()?));\n    let present = word(4)?;\n    if present & (1 << 15) == 0 { return None; }\n    let mut p = 4usize;\n    while word(p)? & (1 << 31) != 0 { p += 4; }\n    p += 4;\n    const FIELDS: [(usize, usize); 15] = [\n        (8,8),(1,1),(1,1),(2,4),(2,2),(1,1),(1,1),(2,2),\n        (2,2),(2,2),(1,1),(1,1),(1,1),(1,1),(2,2)\n    ];\n    for (bit, (align, size)) in FIELDS.iter().enumerate() {\n        if present & (1 << bit) != 0 {\n            p = p.next_multiple_of(*align);\n            h.get(p..p+*size)?;\n            p += *size;\n        }\n    }\n    p = p.next_multiple_of(2);\n    Some(u16::from_le_bytes(h.get(p..p+2)?.try_into().ok()?))\n}\n\n// Unknown frequency is not safe evidence of the fixed channel.\nfn rx_matches_channel(expected: Option<u16>, observed: Option<u16>) -> bool {\n    expected.is_none() || expected == observed\n}\n\n// Count only direct IPv6/UDP headers"
+    ],
+    [
+        "\"submit-action={} submit-group={} submit-unicast={} retry={} tx-error={} short={} errno={} \",",
+        "\"submit-action={} submit-group={} submit-unicast={} retry={} tx-error={} short={} errno={} \",\n            \"own-status-action={} own-status-group={} own-status-unicast={} own-status-fail-flag={} own-status-freq={:?} off-channel-ignored={} unknown-channel-ignored={} \","
+    ],
+    [
+        "value(&self.tx_retry), value(&self.tx_error), value(&self.tx_short), self.last_tx_errno.load(Ordering::Relaxed),\n            value(&self.host_ipv6)",
+        "value(&self.tx_retry), value(&self.tx_error), value(&self.tx_short), self.last_tx_errno.load(Ordering::Relaxed),\n            value(&self.own_action_status), value(&self.own_group_status), value(&self.own_unicast_status),\n            value(&self.own_status_fail_flag), std::array::from_fn::<u64, 5, _>(|i| value(&self.own_status_freq[i])),\n            value(&self.rx_off_channel_ignored), value(&self.rx_unknown_channel_ignored),\n            value(&self.host_ipv6)"
+    ],
+    [
+        "                        use owly_awdl::frame::{parse, Received as Wire};\n                        match parse(rx.frame) {",
+        "                        use owly_awdl::frame::{parse, Received as Wire};\n                        let wire = parse(rx.frame);\n                        // Count only reports carrying the random MAC of this trial\n                        // and matching our AWDL action/data format. No payload logs.\n                        if let Some(flags) = tx_status_flags(&self.buf[..n]) {\n                            let own = match &wire {\n                                Ok(Wire::Action { header, .. }) if header.src == self.mac => {\n                                    count(&self.diagnostics.own_action_status); true\n                                }\n                                Ok(Wire::Data { header, .. }) if header.src == self.mac => {\n                                    if header.dst.is_multicast() { count(&self.diagnostics.own_group_status); }\n                                    else { count(&self.diagnostics.own_unicast_status); }\n                                    true\n                                }\n                                _ => false,\n                            };\n                            if own {\n                                count(&self.diagnostics.own_status_freq[freq_slot(rx.freq)]);\n                                if flags & 1 != 0 { count(&self.diagnostics.own_status_fail_flag); }\n                            }\n                            // TX reports are not received peer frames.\n                            continue;\n                        }\n                        match wire {"
+    ],
+    [
+        "                            _ => {}\n                        }\n                        return Ok(Received {",
+        "                            _ => {}\n                        }\n                        // Preserve raw RX counters above for A/B comparison.\n                        // Only the opt-in strict trial filters the engine input.\n                        if !rx_matches_channel(self.expected_freq, rx.freq) {\n                            if rx.freq.is_some() { count(&self.diagnostics.rx_off_channel_ignored); }\n                            else { count(&self.diagnostics.rx_unknown_channel_ignored); }\n                            continue;\n                        }\n                        return Ok(Received {"
+    ],
+    [
+        "    #[test]\n    fn frequency_and_udp_classification() {",
+        "    #[test]\n    fn tx_status_radiotap_and_channel_gate() {\n        // rate and aligned TX_FLAGS, with the failure flag set.\n        let raw = [0,0,12,0,4,128,0,0,24,0,1,0];\n        assert_eq!(tx_status_flags(&raw), Some(1));\n        assert_eq!(tx_status_flags(&raw[..11]), None);\n        let no_tx = [0,0,9,0,4,0,0,0,24];\n        assert_eq!(tx_status_flags(&no_tx), None);\n        let extended = [0,0,16,0,4,128,0,128,0,0,0,0,24,0,0,0];\n        assert_eq!(tx_status_flags(&extended), Some(0));\n        assert!(rx_matches_channel(None, None));\n        assert!(rx_matches_channel(None, Some(5745)));\n        assert!(rx_matches_channel(Some(2437), Some(2437)));\n        assert!(!rx_matches_channel(Some(2437), Some(5745)));\n        assert!(!rx_matches_channel(Some(2437), None));\n    }\n\n    #[test]\n    fn frequency_and_udp_classification() {"
+    ]
+]
+
 def apply(source, pairs):
     for old, new in pairs:
         if source.count(old) != 1:
@@ -106,10 +157,15 @@ if __name__ == '__main__':
                 pass
             else:
                 raise AssertionError('ambiguous anchors accepted')
+        # The extra stage expects the existing native namespace/telemetry patches.
+        # Validate distinct anchors on the real pinned source at build time.
+        for old, new in CHANNEL_STATUS:
+            assert old != new
         print('Private Owly aggregate telemetry patch fixture PASS')
     elif len(sys.argv) == 3:
         native, driver = map(Path, sys.argv[1:])
-        n, d = apply(native.read_text(), NATIVE), apply(driver.read_text(), DRIVER)
+        n = apply(apply(native.read_text(), NATIVE), CHANNEL_STATUS)
+        d = apply(driver.read_text(), DRIVER)
         native.write_text(n)
         driver.write_text(d)
     else:

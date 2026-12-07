@@ -1225,3 +1225,45 @@ before changing channel or RF behavior. Intel upstream quirks
 recommend channel 6; do not override regulations or disconnect STA
 to investigate this failure. Actual Rust compilation and the new
 counters on the target remain to be verified.
+
+### P4c1 result and P4c2: fixed-channel RX and transmit-status comparison
+
+At 6ad6d98 the target passed all build fixtures and all 65 Wi-Fi
+continuity samples. Peak valid peers: 5 (own device not identified).
+The native path read 31 host mDNS packets and submitted all 38 IPv6
+multicast and 1695 action frames without packet-socket errors, retry,
+short write, node queue expiry or overflow. Six neighbor installs
+succeeded. It received 432 AWDL actions (204 on channel 6, 228 on
+149) and zero parsed AWDL data frames, zero application mDNS packets,
+zero HTTPS connections. Successful write is not a radio TX completion.
+
+A single passive monitor observes both active channel contexts on
+this hardware, while the node advertises a fixed channel 6 schedule.
+Add an optional controlled RX-channel gate: count all parsed
+received AWDL frames before filtering, but feed only frames explicitly
+reported on channel 6 to the fixed-channel engine. This is an
+experiment, not proof that off-channel input caused the failure.
+No channel, regulatory, station, TX rate or firmware change is made.
+Unknown-frequency input is rejected only in strict mode. The default
+without the flag preserves the previous receive-channel policy.
+
+The private monitor also counts radiotap TX_FLAGS reports matching
+our generated AWDL source MAC and action/data format, separately for
+action, group and unicast. These reports are excluded from engine
+RX. PACKET_IGNORE_OUTGOING remains enabled so ordinary outgoing
+socket copies are not counted. Report frequency may be unknown;
+a missing report is not proof of transmission failure. The raw FAIL
+bit is not a reliable success indicator for multicast or NO_ACK.
+A separate owned receiver is still needed to prove over-air delivery.
+
+Run the strict comparison from the repository root:
+
+    sudo ./build-linux-p0/owly-kernel-target/release/examples/neko_kernel_coex 0000:c0:00.0 --discover "$PWD" --ble-beacon --strict-rx-channel
+
+Rebuild the private Owly trial first. Refresh the phone's compatible
+sharing screen after discovery readiness. For the baseline, omit
+--strict-rx-channel. If the operator has an independent known-good
+AirDrop sender or second radio, use it to discriminate device
+interoperability from RF behavior. Do not assume a nearby peer belongs
+to the operator. This remains discovery-only, no file reception.
+Actual compilation and target hardware behavior need verification.

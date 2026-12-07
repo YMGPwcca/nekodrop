@@ -377,7 +377,7 @@ fn check_radio_nm(trial: &Trial, sta: &Sta, name: &str) -> io::Result<()> {
     }
 }
 
-fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, signals: &SignalFd, trial: &mut Trial) -> Result<Option<ExitStatus>, Box<dyn std::error::Error>> {
+fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, strict_rx_channel: bool, signals: &SignalFd, trial: &mut Trial) -> Result<Option<ExitStatus>, Box<dyn std::error::Error>> {
     if [GO, MON, TAP, "awdl0", "owlygo0", "owlymon0"].iter().any(|n| System.exists(n)) {
         return Err(err("existing AWDL/test interfaces; refusing to take them over").into());
     }
@@ -417,7 +417,8 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, signal
     let (tx, rx) = watch::channel(Vec::new());
     let source = mac.link_local();
     let namespace = if discovery.is_some() { Some(trial.create_namespace()?) } else { None };
-    let node = Native::start_in_netns(MON, if namespace.is_some() { NS_TAP } else { TAP }, cfg, tx, namespace.as_ref())?;
+    println!("P4c RX policy: strict-channel={strict_rx_channel}; GO channel 6");
+    let node = Native::start_in_netns(MON, if namespace.is_some() { NS_TAP } else { TAP }, cfg, tx, namespace.as_ref(), strict_rx_channel)?;
     let failed = node.failed();
     let index = node.index;
     trial.node = Some(node);
@@ -493,16 +494,18 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, signal
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 || !nix::unistd::Uid::effective().is_root() {
-        return Err(err("usage (sudo): neko_kernel_coex PCI_BDF [OWN_AWDL_MAC] [--discover REPO_ROOT] [--ble-beacon]").into());
+        return Err(err("usage (sudo): neko_kernel_coex PCI_BDF [OWN_AWDL_MAC] [--discover REPO_ROOT] [--ble-beacon] [--strict-rx-channel]").into());
     }
     let mut target = None;
     let mut root = None;
     let mut ble = false;
+    let mut strict_rx_channel = false;
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--discover" if root.is_none() => root = Some(rest.next().ok_or_else(|| err("--discover requires repository root"))?),
             "--ble-beacon" if !ble => ble = true,
+            "--strict-rx-channel" if !strict_rx_channel => strict_rx_channel = true,
             s if !s.starts_with('-') && target.is_none() => {
                 let m: MacAddr = s.parse().map_err(|_| err("invalid target MAC"))?;
                 if m.0 == [0; 6] || m.0[0] & 1 != 0 { return Err(err("target must be nonzero unicast").into()); }
@@ -511,7 +514,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(err("unexpected or duplicate option").into()),
         }
     }
-    if ble && root.is_none() { return Err(err("--ble-beacon requires --discover").into()); }
+    if (ble || strict_rx_channel) && root.is_none() {
+        return Err(err("--ble-beacon and --strict-rx-channel require --discover").into());
+    }
     let discovery = root.map(|r| Discovery::new(r, ble)).transpose()?;
     if let Some(options) = discovery.as_ref() { options.preflight()?; }
     let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600)
@@ -524,7 +529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sta = Sta::new(selected_station(&args[1])?)?;
     println!("P4 kernel preflight PASS: {}, {}, STA {} MHz; no VFIO or driver handoff", sta.name, sta.phy, sta.freq);
     let mut trial = Trial { owned: Vec::new(), node: None, namespace: None, discovery: None, beacon: None };
-    let result = run(&sta, target, discovery.as_ref(), &signals, &mut trial);
+    let result = run(&sta, target, discovery.as_ref(), strict_rx_channel, &signals, &mut trial);
     let cleanup = trial.cleanup();
     let after = sta.check();
     if let Err(e) = &cleanup { eprintln!("{e}"); }
