@@ -1464,3 +1464,55 @@ positive AP control does not distinguish RF transmission failure
 from firmware filtering or unobserved receive paths. This is a
 diagnostic, not a driver fix. No hardware or kernel verifier test
 has yet been performed for the new probe.
+
+#### P5a target result (CachyOS 7.3.8-1, AX210 firmware 89)
+
+At 8872b53 the probe compiled and attached with the running kernel's
+tracepoint layout (dev=8, hdr_offset=14, rxbuf=16). Baseline:
+227 selected events, 152 MPDUs, 152 associated-AP transmitter frames,
+zero layout errors. During the radio-only GO 149 trial:
+7898 selected events, 4966 MPDUs, 4916 associated-AP transmitter
+frames, zero selected-phone frames, zero layout errors. P4 reported
+41 sampled STA continuity checks, 1090 action and 27 group submissions,
+1116 TX statuses, zero status failure flags, zero target RX. BPF
+cleanup succeeded. Neither local TX status nor prior phone outbound
+captures establish actual RF transmission on the advertised channel.
+The phone's transmitter and schedule were not independently
+revalidated during this particular P5a trial.
+
+The positive control validates this tracepoint's MPDU offset and
+device selection for received AP traffic. The result does not locate
+a loss between the tracepoint and Owly, because the selected target
+did not appear at the tracepoint. It does not rule out unobserved
+firmware RX paths, changing phone state, airtime/channel-context
+scheduling or RF delivery. Do not infer that Intel hardware is
+incapable of AWDL or that a particular firmware filter is proved
+to be the root cause.
+
+Source audit of CachyOS/linux tag cachyos-7.3.8-1:
+- drivers/net/wireless/intel/iwlwifi/mvm/mac-ctxt.c
+  (blob b2c5be22c293cfb049c3174551fd6d8c6212f7d9):
+  GO uses the ordinary AP filter initialization; monitor listener
+  requests MAC_FILTER_IN_PROMISC and MAC_FILTER_IN_CONTROL_AND_MGMT.
+  This supports a hypothesis of firmware filtering for foreign-BSSID
+  AWDL frames. It is not an on-air observation.
+- drivers/net/wireless/intel/iwlwifi/mvm/mld-mac.c
+  (blob b65825747b9dd0c1b357371220c483c37a77af6a):
+  the MLD API has a separate MAC configuration path. Determine
+  the active firmware API before designing a driver patch.
+
+Stop repeated identical GO/monitor and application discovery trials.
+The next high-information experiment is a physically independent
+receiver on 5745 MHz (second radio or known-good Apple peer nearby),
+correlating only the two operator-owned transmitters. Keep the
+AX210 STA association and bandwidth unchanged. An ordinary Apple
+peer is a functional positive control, not a substitute for
+channel-specific RF capture. If independent RF confirms phone AWDL
+reaches the location but Intel tracepoint misses it, investigate the
+GO firmware filter and RX context. If NekoDrop frames do not appear
+over air, investigate TX context and firmware scheduling first.
+Do not force active monitor, override regulatory constraints, issue
+raw firmware configuration commands, livepatch/reload modules,
+or disconnect the STA. An offline driver prototype can be reviewed
+without installation; activating it would require separately
+authorized downtime. No driver change is included in this milestone.
