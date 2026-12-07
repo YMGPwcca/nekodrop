@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import ipaddress
 from awdl_tap import TapSession
 from sta_session import StaSession
+from kernel_coex import handoff_error
 import os
 from pathlib import Path
 import re
@@ -39,14 +40,15 @@ def main():
     p.add_argument("--observe-peer-mac",
                    help="own test device AWDL transmitter MAC; count matching frames only")
     p.add_argument("--keep-wifi", action="store_true",
-                   help="experimental dual-MAC STA + AWDL; reuse current WPA2/DHCP network")
+                   help="experimental VFIO dual-MAC STA trial; interrupts Wi-Fi during driver handoff")
+    p.add_argument("--accept-driver-handoff", action="store_true",
+                   help="explicitly accept the VFIO station trial's initial and final Wi-Fi interruptions")
     p.add_argument("--allow-wifi-disconnect", action="store_true",
                    help="explicitly allow the old exclusive radio probes")
     args = p.parse_args()
-    if args.keep_wifi and args.allow_wifi_disconnect:
-        p.error("choose --keep-wifi or --allow-wifi-disconnect")
-    if not args.keep_wifi and not args.allow_wifi_disconnect:
-        p.error("exclusive probes disconnect Wi-Fi; use --keep-wifi or explicitly --allow-wifi-disconnect")
+    refused = handoff_error(args.keep_wifi, args.allow_wifi_disconnect, args.accept_driver_handoff)
+    if refused:
+        p.error(refused)
     if args.keep_wifi:
         if args.mdns_probe or args.peer_ip:
             p.error("--keep-wifi currently supports discovery only")

@@ -163,3 +163,7 @@ if(BUILD_TESTING)
   target_compile_options(neko_txpower_v6_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME linux_txpower_v6_policy COMMAND neko_txpower_v6_test)
 endif()
+
+if(BUILD_TESTING)
+  add_test(NAME linux_kernel_coexistence_inventory COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/kernel_coex_test.py")
+endif()

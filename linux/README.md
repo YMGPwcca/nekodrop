@@ -1037,3 +1037,46 @@ Expect a bounded power plan before PCI takeover, an actual firmware
 domain/profile, a completed v6 device TX power command, STA association,
 DHCP and gateway checks; rollback still runs on any failure. There
 is still one initial driver handoff and no claim of seamless Wi-Fi.
+
+### P4b: preserve the existing kernel Wi-Fi connection
+
+At a45d78a, 20/20 tests and the 16 dBm software power plan passed
+on the operator's AX210, but the bounded passive scan returned no
+country notice, leaving the firmware in world domain 00. It refused
+TX before the cap command or station context. The original Wi-Fi
+profile and gateway returned on wlan18. No concurrent association,
+device power command, or AirDrop transaction was demonstrated.
+
+VFIO necessarily replaces iwlwifi and disconnects the managed
+station on entry and exit. Even a successful userspace STA session
+cannot make that handoff seamless. The user's requirement is to keep
+the existing AP association without driver takeover. The old
+--keep-wifi name is therefore no longer sufficient consent to take
+over the card: that experimental path requires explicit
+--accept-driver-handoff, before any setup. Exclusive probes still
+require --allow-wifi-disconnect. No automatic fallback.
+
+Owly at 9d4b0fe distinguishes shared (monitor on STA channel),
+exclusive (station down), and concurrent (P2P GO on its own channel
+plus monitor, STA left associated). AX210 8086:2725 is tested only
+in exclusive mode; AX211 8086:51f0 is the confirmed Intel concurrent
+case. Its actual nl80211 precondition is support for Station,
+P2pGo and Monitor together across two channels (software iftypes
+excluded from hardware interface limits). This is an advertised
+capability check, not proof of successful concurrent injection.
+
+    python3 linux/kernel_coex.py --bdf 0000:c0:00.0
+
+The new inventory only resolves the existing PCI/netdev/PHY sysfs
+paths and queries iw link/phy info. It reports the existing STA
+frequency, supported modes, software modes and full combination
+limits without reporting SSID or BSSID. It does not scan, add
+interfaces, change channels, reset hardware or modify NM.
+Use this before designing the kernel-backed path. Do not override
+Owly's AX210 mode or start another VFIO run to test this inventory.
+The kernel backend is not yet implemented or validated.
+
+The standalone inventory/handoff-policy fixture passed locally.
+The full target CTest suite and actual iw output are not verified
+in the container. Expect 21 Linux tests if rebuilding, but no build
+or sudo is needed to run the new inventory.
