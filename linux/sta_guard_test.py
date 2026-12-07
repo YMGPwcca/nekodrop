@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-from sta_guard import effective_country, check_regulatory, check_channels, restore_wifi
+from sta_guard import effective_country, check_regulatory, check_channels, restore_wifi, common_power_plan
 
 REG = '''global
 country VN: DFS-FCC
@@ -77,6 +77,15 @@ except RuntimeError as exc:
     assert '0 distinct exact entries' in str(exc) and '2437.5 MHz [6]' in str(exc)
 else:
     raise AssertionError('nonzero offset accepted')
+
+# Same fixture as the observed VN/US pair. Channel 6 is 20 dBm here,
+# so the common cap is 14 dBm; a 22 dBm PHY row would yield 16 dBm.
+assert common_power_plan(REG, INFO, 'phy0', 'VN', 6, 149) == 'VN:US:6:149:112'
+assert common_power_plan(REG, INFO.replace('(20.0 dBm)', '(22.0 dBm)'), 'phy0', 'VN', 6, 149) == 'VN:US:6:149:128'
+assert common_power_plan(REG, INFO, 'phy1', 'VN', 6, 6) == ''
+rejects(lambda: common_power_plan(REG, INFO, 'phy0', 'VN', 149, 6))
+rejects(lambda: common_power_plan(REG.replace('(5725 - 5850 @ 80), (N/A, 30), (N/A), AUTO-BW', '(5725 - 5850 @ 80), (N/A, 30), (N/A), AUTO-BW\n    (5740 - 5750 @ 20), (N/A, 20), (N/A), NO-IR', 1), INFO, 'phy0', 'VN', 6, 149))
+rejects(lambda: common_power_plan(REG, INFO.replace('(22.0 dBm)', '(6.0 dBm)'), 'phy0', 'VN', 6, 149))
 
 # Simulate PCI interface appearing before NM, then being renamed and a
 # disconnected profile being activated. Verify gateway, not just binding.

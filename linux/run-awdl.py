@@ -128,7 +128,7 @@ def main():
                          NEKO_AWDL_LONG_DISCOVERY="1" if args.discover_probe else "0",
                          NEKO_READY_FD=str(ready_w), NEKO_AWDL_CHANNEL=str(args.channel),
                          NEKO_BT_COEX=str(args.bt_coex), NEKO_AWDL_REG_COUNTRY=args.reg_country)
-        for key in ("NEKO_STA_CONFIG_FD", "NEKO_STA_TAP_FD"):
+        for key in ("NEKO_STA_CONFIG_FD", "NEKO_STA_TAP_FD", "NEKO_STA_REG_PLAN"):
             radio_env.pop(key, None)
         radio_fds = (a.fileno(), ready_w) if ready_w >= 0 else (a.fileno(),)
         if station:

@@ -977,3 +977,63 @@ The standalone MCC reply policy regression passed locally in C++20
 Release and ASan/UBSan; the full integrated target build and actual
 GET_CURRENT response after a denial still require hardware testing.
 Expect 19 Linux tests after rebuilding.
+
+### P4a: bounded Intel v6 device TX power trial on the existing AP
+
+The target built 89a2e9f with 19/19 tests. The only usable network
+remains the existing 5 GHz WPA2 AP, channel 149; the similar 2.4 GHz
+SSID is a different network and is not available. Do not change AP
+configuration or reconnect to another network.
+
+The pinned AX210 API 68 firmware has REDUCE_TX_POWER_CMD command
+version 6 in its command-version TLV. The matching historical ABI
+is Linux v6.1 drivers/net/wireless/intel/iwlwifi/fw/api/power.h:
+16-byte common fields, 96-byte v6 tail. The ordinary SET_DEVICE
+mode supplies restrictions for 2.4, 5-low and 5-high bands in 1/8 dBm
+units. Do not use the smaller common header from current firmware APIs.
+
+For concurrent sessions involving 5 GHz, the unprivileged read-only
+preflight and privileged launcher derive an exact-channel plan from the
+global physical-country rules, actual selected PHY rules and per-channel
+limits. Every overlapping rule must be unconditional for 20 MHz operation.
+The device cap is at least 6 dB below the smallest reported limit and
+never above 16 dBm; fail if no margin exists. A differing self-managed
+PHY country is supported in this first trial only for AWDL channel 6
+and an existing STA on channel 149. Both global and PHY domains must
+be known and both tables must authorize those channels. The launcher
+passes the derived plan only to the privileged radio; it strips any
+inherited plan. It does not alter country settings or override
+firmware ACTIVE/VALID flags. The firmware must report one of the two
+checked countries, and both channels must be active and free of radar,
+DFS and indoor-only requirements. If the kernel domain differs, do not
+try to force the global domain; use a passive scan to learn the real
+firmware domain. Unexpected domains, unsupported ABI, incomplete
+profiles and failed power commands abort before context creation.
+
+The device-wide cap command must complete before either radio context
+is created. Later firmware regulatory notices are checked; on a valid
+profile update, the cap is reissued before further host data TX.
+This uses the standard Intel restriction mechanism, not a claim of
+measured EIRP, certified regulatory enforcement, or verified hardware
+acceptance. The initial test remains fixed 20 MHz, 60s, WPA2/DHCP.
+The original 5 GHz exclusive path keeps its strict same-country gate.
+Physical RF output, firmware behavior, and association are not yet
+verified on hardware. The operator must use the actual country and
+locally permitted radio configuration.
+
+Local C++20 exact v6 payload and plan fixtures passed Release and
+ASan/UBSan. The Python intersection/power plan, NM recovery and WPA2
+profile fixtures passed. Full Intel compilation and hardware are
+not available locally (GitHub clone DNS failure, no AX210). Expect
+20 Linux tests. Run read-only preflight first, then at most one
+bounded concurrent test from a local console:
+
+    python3 linux/sta_session.py --check --bdf 0000:c0:00.0 --reg-country VN --channel 6
+    cmake --build build-linux-p0 -j
+    ctest --test-dir build-linux-p0 --output-on-failure
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --keep-wifi --reg-country VN --rssi-threshold -85 --ble-beacon --bt-coex 1 --channel 6
+
+Expect a bounded power plan before PCI takeover, an actual firmware
+domain/profile, a completed v6 device TX power command, STA association,
+DHCP and gateway checks; rollback still runs on any failure. There
+is still one initial driver handoff and no claim of seamless Wi-Fi.

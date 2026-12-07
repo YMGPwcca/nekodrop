@@ -138,7 +138,7 @@ class StaSession:
             raise RuntimeError('unsupported band/channel or security (need WPA2 on 2.4/5 GHz)')
         if self.channel > 14 and (not re.fullmatch(r'[A-Z]{2}', self.country) or self.country == 'ZZ'):
             raise RuntimeError('5 GHz station requires --reg-country matching the physical operating country')
-        inspect_kernel(self.original, self.country, [self.channel, self.awdl_channel])
+        self.reg_plan = inspect_kernel(self.original, self.country, [self.channel, self.awdl_channel])
         self.mac = Path('/sys/class/net', self.original, 'address').read_text().strip()
         previous_gateway, metric = gateway(self.original)
         if not reachable(self.original, previous_gateway):
@@ -192,7 +192,8 @@ class StaSession:
         print(f'P4 preflight PASS: {self.original}, AP channel={self.channel}; prepared {NAME} (DHCP, no persistent profile)', flush=True)
 
     def env(self):
-        return {'NEKO_STA_TAP_FD': str(self.tap_fd), 'NEKO_STA_CONFIG_FD': str(self.config_fd)}
+        return {'NEKO_STA_TAP_FD': str(self.tap_fd), 'NEKO_STA_CONFIG_FD': str(self.config_fd),
+                'NEKO_STA_REG_PLAN': self.reg_plan}
 
     def fds(self):
         return (self.tap_fd, self.config_fd)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Read-only kernel regulatory preflight and bounded Wi-Fi recovery."""
+import math
 import os
 import re
 import subprocess
@@ -119,6 +120,47 @@ def check_regulatory(reg, info, phy, country, channels):
     return domain
 
 
+def common_power_plan(reg, info, phy, country, awdl, sta):
+    """Derive a conservative device-wide cap; never use a caller-supplied dBm."""
+    channels = [awdl, sta]
+    domain = check_regulatory(reg, info, phy, country, channels)
+    if not any(ch > 14 for ch in channels):
+        return ''
+    if domain != country and (awdl, sta) != (6, 149):
+        raise RuntimeError('different PHY country supported only for AWDL 6 / STA 149 trial')
+    # Recheck every overlapping rule, including partial overlaps, for
+    # restrictions which a permissive full-width rule alone cannot negate.
+    sections = regulatory_sections(reg)
+    domains = [sections['global'], sections.get(phy, sections['global'])]
+    powers = check_channels(info, channels)
+    limits = list(powers.values())
+    for ch in set(channels):
+        freq = channel_frequency(ch)
+        for cc, _, rules in domains:
+            limits.append(rule_power(rules, ch, cc))
+            for line in rules:
+                bounds = re.match(r'^\(\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)', line)
+                if not bounds:
+                    raise RuntimeError('unrecognized regulatory rule; no power plan')
+                low, high = map(float, bounds.groups())
+                if low >= freq + 10 or high <= freq - 10:
+                    continue
+                match = RULE.fullmatch(line)
+                if not match:
+                    raise RuntimeError(f'channel {ch}: overlapping conditional rule; no power plan')
+                flags = {flag.strip().upper() for flag in match[5].split(',') if flag.strip()}
+                if float(match[3]) < 20 or not flags <= WIDTH_FLAGS:
+                    raise RuntimeError(f'channel {ch}: overlapping restricted rule; no power plan')
+                limits.append(float(match[4]))
+    # The command uses 1/8 dBm. Stay at least 6 dB below the minimum
+    # reported limit, with a hard 16 dBm ceiling for this initial trial.
+    # This is a software cap, not a measurement or RF certification.
+    cap = min(16, math.floor(min(limits) - 6))
+    if cap < 1:
+        raise RuntimeError('insufficient margin for bounded power trial')
+    return f'{country}:{domain}:{awdl}:{sta}:{cap * 8}'
+
+
 def inspect_kernel(iface, country, channels):
     phy = (Path('/sys/class/net') / iface / 'phy80211').resolve(strict=True).name
     if not re.fullmatch(r'phy\d+', phy):
@@ -131,9 +173,13 @@ def inspect_kernel(iface, country, channels):
         raise RuntimeError('install iw on the Linux host for read-only preflight') from exc
     domain = check_regulatory(reg, info, phy, country, channels)
     print(f'P4 kernel regulatory preflight PASS: {phy}, country={domain}, channels={sorted(set(channels))}', flush=True)
-    if any(ch > 14 for ch in channels) and domain != country:
-        print(f'P4 global/PHY 20 MHz rule intersection PASS ({country}/{domain}); '
-              f'firmware must still confirm {country} after takeover before any TX', flush=True)
+    # Caller supplies [STA channel, AWDL channel] in this order.
+    plan = common_power_plan(reg, info, phy, country, channels[1], channels[0])
+    if plan:
+        cap = int(plan.rsplit(':', 1)[1]) / 8
+        print(f'P4 bounded power plan: {country}/{domain}, channels={sorted(set(channels))}, '
+              f'device cap={cap:g} dBm requested; firmware profile and cap command must pass', flush=True)
+    return plan
 
 
 def restore_wifi(bdf, profile, pci_interface, nm, gateway, reachable, timeout=30,

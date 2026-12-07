@@ -10,6 +10,7 @@
 #include "awdl_session.h"
 #include "awdl_discovery_policy.h"
 #include "linux_mcc_policy.h"
+#include "linux_txpower_v6.h"
 #include "wifi_sta.h"
 #include "coex_plan.h"
 #include <fcntl.h>
@@ -101,17 +102,51 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
            gp!=UINT32_MAX && (gp&IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
   };
   const bool needs_country=ch!=6 || (concurrent && sta_cfg.channel>14);
+  const bool bounded_power=concurrent && needs_country;
+  const char *plan_env=std::getenv("NEKO_STA_REG_PLAN");
+  neko::txpower::Plan power_plan;
+  if (bounded_power && (!plan_env || !neko::txpower::parse(plan_env,expected_country,ch,sta_cfg.channel,power_plan))) {
+    error="missing or invalid kernel regulatory power plan; no TX";return false;
+  }
+  bool power_armed=!bounded_power;
+  const auto country_ok=[&] {
+    return !needs_country || (bounded_power ? neko::txpower::domain_ok(power_plan,current_country()) :
+                              current_country()==expected_country);
+  };
   const auto active_nonradar=[&](uint8_t channel) {
     const auto flags=channel_flags(channel);
-    return neko_channel_active(flags) && !(flags&IWX_NVM_CHANNEL_RADAR);
+    const uint32_t blocked=IWX_NVM_CHANNEL_RADAR |
+        (bounded_power ? (IWX_NVM_CHANNEL_DFS|IWX_NVM_CHANNEL_INDOOR_ONLY) : 0u);
+    return neko_channel_active(flags) && !(flags&blocked);
   };
   auto station_channel_ok=[&] {
-    return !concurrent || (active_nonradar(sta_cfg.channel) &&
-           (sta_cfg.channel<=14 || current_country()==expected_country));
+    return !concurrent || (active_nonradar(sta_cfg.channel) && country_ok());
+  };
+  const auto channels_ok=[&] {
+    return active_nonradar(ch) && country_ok() && station_channel_ok();
   };
   auto radio_ok=[&] {
-    return hardware_ok() && active_nonradar(ch) &&
-           (ch==6 || current_country()==expected_country) && station_channel_ok();
+    return hardware_ok() && channels_ok() && power_armed;
+  };
+  const auto apply_power=[&] {
+    if (!bounded_power) return true;
+    power_armed=false;
+    neko::txpower::Command cmd{};
+    const unsigned ver=cmd_version(IWX_LONG_GROUP,IWX_REDUCE_TX_POWER_CMD);
+    if (!hardware_ok() || !channels_ok() ||
+        !neko::txpower::device_command(ver,power_plan.q8,cmd)) {
+      error="unsupported TX power ABI or unauthorized channel profile; no TX";return false;
+    }
+    if (!nic_lock()) {error="TX power command lock failed";return false;}
+    const int err=send_cmd(IWX_REDUCE_TX_POWER_CMD,cmd.data(),cmd.size(),false,nullptr);
+    nic_unlock();
+    if (err || !hardware_ok() || !channels_ok()) {
+      error="firmware device TX power command failed; no TX";return false;
+    }
+    power_armed=true;
+    _log("P4 device TX power v6 command completed: cap="+std::to_string(power_plan.q8/8)+
+         " dBm requested; firmware country="+current_country());
+    return true;
   };
   if (!hardware_ok() || _tx_stats.submitted || !neko_channel_valid(channel_flags(ch))) {
     error="AWDL requested channel is invalid or firmware unhealthy"; return false;
@@ -119,7 +154,9 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
   if (concurrent && !neko_channel_valid(channel_flags(sta_cfg.channel))) {
     error="station channel invalid in firmware";return false;
   }
-  if (concurrent && needs_country && current_country()!=expected_country) {
+  // Do not repeat a denied country request for an independently checked
+  // self-managed PHY. Learn the firmware's actual domain passively.
+  if (bounded_power && power_plan.actual==power_plan.kernel && current_country()!=expected_country) {
     // A request for the operator's real country, checked against the host
     // PHY by the launcher before PCI takeover. Use the MCC API only, not a
     // fabricated BIOS/ME/Wi-Fi source. Honor the actual firmware reply.
@@ -173,12 +210,18 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     _log("P3c3 regulatory scan result: domain="+current_country()+
          " channel="+std::to_string(ch)+" flags="+std::to_string(channel_flags(ch)));
   }
-  if(needs_country && current_country()!=expected_country) {
+  if(!country_ok()) {
     error="firmware country="+current_country()+", declared="+std::string(expected_country)+
-          "; no AWDL/STA TX. Correct the actual AP region or use 2.4 GHz";return false;
+          "; not authorized by the checked regulatory plan; no AWDL/STA TX";return false;
   }
-  if (!radio_ok()) {
+  if (!hardware_ok() || !channels_ok()) {
     error="requested AWDL or STA channel remains passive or unavailable; no TX";return false;
+  }
+  // Before creating either transmitting MAC/PHY context, require the
+  // normal Intel device-wide power restriction command to complete.
+  if (!apply_power()) return false;
+  if (_notice_pending) {
+    error="new regulatory notice pending before context creation; no TX";return false;
   }
   StaDeviceOf<IwxDevice> sta_dev(*this);
   std::unique_ptr<WifiStation> station;
@@ -206,9 +249,9 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     bool io_error=false;
   };
   auto state=std::make_shared<LinkState>();
-  set_rx_handler([state,fd,data_mode,ch,sta=station.get(),&station_channel_ok](const RxFrame &f) {
+  set_rx_handler([this,state,fd,data_mode,ch,sta=station.get(),&station_channel_ok,&power_armed](const RxFrame &f) {
     if (sta && f.data && f.len>=24 && sta->owns(f)) {
-      if (station_channel_ok()) sta->on_frame(f);
+      if (power_armed && !_notice_pending && station_channel_ok()) sta->on_frame(f);
       return;
     }
     if (!state->ready || f.channel!=ch || !f.data || f.len<40) return;
@@ -262,7 +305,20 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
       }
       bool busy=poll()>0;
       // Honor later firmware regulatory notices before accepting more TX.
-      answer_country_notice(nullptr);
+      if (_notice_pending) {
+        // The command can poll RX recursively. Keep station callbacks
+        // from submitting frames until the new profile is verified.
+        if (bounded_power) power_armed=false;
+        const bool updated=answer_country_notice(nullptr);
+        if (!hardware_ok() || !channels_ok()) {
+          error="firmware withdrew AWDL/STA channel authorization";return false;
+        }
+        if (bounded_power) {
+          if (updated) {if(!apply_power()) return false;}
+          else power_armed=true; // duplicate notice, no profile change
+        }
+        if (_notice_pending) continue;
+      }
       if (!radio_ok()) {
         error="firmware withdrew AWDL/STA channel authorization";return false;
       }
@@ -329,7 +385,7 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
             }
             const uint64_t now=now_us();
             // Keep action-only policy unchanged; bounded opt-in IPv6 data.
-            if (!state->ready || f.empty() || !radio_ok() ||
+            if (!state->ready || f.empty() || _notice_pending || !radio_ok() ||
                 (last_tx && now-last_tx<10000) ||
                 (is_data ? state->data_tx>=limits.data_limit : actions>=limits.action_limit)) {
               error="AWDL TX rejected by session policy"; return false;
