@@ -474,6 +474,11 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, signal
             println!("P4 kernel continuity: checks={checks} peak-valid-peers={peak} own-target-seen={}",
                 if target.is_some() { if target_seen { "yes" } else { "no" } } else { "not selected" });
         }
+        if checks == 1 || checks % 10 == 0 {
+            if let Some(node) = trial.node.as_ref() {
+                println!("P4 native counters: {}", node.trial_diagnostics());
+            }
+        }
         sleep(Duration::from_secs(1));
     }
     if checks < 10 { return Err(err("too few continuity samples").into()); }

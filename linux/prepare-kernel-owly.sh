@@ -24,8 +24,11 @@ mkdir -p "$work/crates/owly-radio/examples"
 cp "$root/linux/kernel/neko_kernel_coex.rs" "$work/crates/owly-radio/examples/neko_kernel_coex.rs"
 python3 -B "$root/linux/kernel/patch-native.py" --self-test
 python3 -B "$root/linux/kernel/patch-native.py" "$work/crates/owly-radio/src/native.rs"
+python3 -B "$root/linux/kernel/patch-telemetry.py" --self-test
+python3 -B "$root/linux/kernel/patch-telemetry.py" "$work/crates/owly-radio/src/native.rs" "$work/crates/owly-awdl/src/driver.rs"
 export CARGO_TARGET_DIR="$target"
 cd "$work"
+cargo test --release --locked -p owly-radio --lib neko_diagnostic_tests
 cargo test --release --locked -p owly-radio --example neko_kernel_coex
 cargo test --release --locked -p owly-radio --test injection concurrent_mode_runs_a_go_beside_the_station
 cargo build --release --locked -p owly-radio --example neko_kernel_coex

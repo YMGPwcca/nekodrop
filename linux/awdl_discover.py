@@ -184,6 +184,7 @@ def run(source, engine, duration=DURATION):
         raise RuntimeError('pinned engine generated unexpected DNS-SD response')
     announcements = queries = local_queries = remote_ptr = 0
     browse_queries = qu_responses = 0
+    socket_rx = rejected_source = rejected_pktinfo = accepted = 0
     with tempfile.TemporaryDirectory(prefix='neko-discover-') as keys:
         context = receiver.tls_context(keys)
         with DiscoverServer(source, iface, context, receiver, transfer) as server, \
@@ -231,15 +232,19 @@ def run(source, engine, duration=DURATION):
                         packet, anc, flags, peer = s.recvmsg(1232, socket.CMSG_SPACE(20))
                     except TimeoutError:
                         continue
+                    socket_rx += 1
                     addr = ipaddress.IPv6Address(peer[0])
                     if (flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or peer[1] != 5353 or
                             not addr.is_link_local or addr == source):
+                        rejected_source += 1
                         continue
                     if not any(level == socket.IPPROTO_IPV6 and typ == socket.IPV6_PKTINFO and
                                len(value) == 20 and value[16:] == index and
                                value[:16] in (source.packed, GROUP.packed)
                                for level, typ, value in anc):
+                        rejected_pktinfo += 1
                         continue
+                    accepted += 1
                     remote_ptr += bool(airdrop_ptr_count(packet))
                     asked = question_types(packet)
                     queries += bool(asked)
@@ -267,6 +272,8 @@ def run(source, engine, duration=DURATION):
     print(f'P3c3 DNS-SD announcements={announcements} remote-query-packets={queries} '
           f'local-service-query-packets={local_queries} remote-airdrop-ptr-packets={remote_ptr} '
           f'browse-queries={browse_queries} QU-replies={qu_responses}', flush=True)
+    print(f'P4c mDNS socket-rx={socket_rx} accepted={accepted} '
+          f'rejected-source-port-or-truncated={rejected_source} rejected-pktinfo={rejected_pktinfo}', flush=True)
     print(f'P3c3 HTTPS connections={connections} Discover-served={completed} other-posts-refused={refused}', flush=True)
     return 0 if completed else 1
 

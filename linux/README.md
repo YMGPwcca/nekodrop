@@ -1189,3 +1189,39 @@ with VFIO. On hard kill a named nekodrop-kernel-PID-nonce namespace
 may remain; inspect it manually instead of deleting unrelated namespaces.
 Rust compile and hardware behavior of this namespace extension still
 require target validation.
+
+### P4c result and P4c1: locate the native data-plane failure
+
+At 36bcf9e the target passed the Rust tests, real winawdl loopback
+fixture, isolated TAP setup, BlueZ registration, all 65 sampled Wi-Fi
+continuity checks over 70 seconds and cleanup. Peak valid peers: 3,
+not correlated to the operator's own device. The application submitted
+25 announcements and 5 browse queries but accepted no remote queries
+or AirDrop PTRs and served zero HTTPS connections. Do not infer radio
+transmission from a successful UDP send, or application discovery from
+an AWDL action peer.
+
+The follow-up uses exactly the same radio policy, channel 6, namespace,
+BLE and discovery-only mode. It patches only the disposable Owly
+source to publish aggregate counters: host TAP IPv6/mDNS reads,
+AWDL node action/data/scheduler/queue stats, full packet-socket writes
+(group/unicast/action), errors/retries/short writes, received AWDL
+action/data by radiotap frequency (6/44/149/other/unknown), data
+addressed to our trial MAC or multicast, peer IPv6/mDNS deliveries,
+TAP write failures and neighbor-install results. Direct IPv6 UDP
+5353 counters do not classify packets with extension headers.
+The Python helper additionally reports raw socket receive and
+rejection totals. No payloads, peer names, or addresses are logged.
+Kernel submission success is NOT an over-air TX completion or ACK.
+
+Use the same P4c command, refresh Apple-compatible Quick Share on
+your own phone after "P3c3 DISCOVER ready", and leave the radio
+running for the full observation. A known own AWDL transmitter MAC
+may be appended before --discover; do not substitute the AP/Bluetooth
+or ordinary station MAC. If available, an owned Apple device provides
+an independent interoperability comparison. No file transfer is
+enabled. Inspect P4 AWDL STATS, P4 native final, and P4c mDNS counters
+before changing channel or RF behavior. Intel upstream quirks
+recommend channel 6; do not override regulations or disconnect STA
+to investigate this failure. Actual Rust compilation and the new
+counters on the target remain to be verified.
