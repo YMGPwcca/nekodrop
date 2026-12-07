@@ -295,3 +295,26 @@ ASan/UBSan; the pinned OWL build and actual radio exchange have not yet
 been run on the target. The legacy OWL parser is experimental and is
 not security audited. P3c2 will require the full OWL scheduler and Linux
 TAP/IPv6 data plane before integrating the AirDrop application.
+
+### P3c1 diagnostic follow-up
+
+The operator's hardware run after 69fd5a1 reported 209 successful action
+TX completions, 107 AWDL RX records forwarded with zero socket drops, and
+both process exits and recovery FLR successful. OWL rejected all 107 records
+and did not validate a peer. This proves the transport is functioning but
+does not identify the origin of those frames or establish peer discovery.
+
+The diagnostic build preserves the pinned OWL parser and its RSSI/version
+checks, and adds aggregate return codes, signed RSSI range, action header
+version/subtype counts and the last TLV type/length before a parser error.
+The last TLV is a diagnostic hint, not necessarily the failed TLV (the error
+may occur after that callback). No MAC addresses, names, packet payloads
+or captures are collected by the new counters. The probe keeps running as
+an unprivileged process. No changes to radio firmware, regulatory flags,
+or VFIO hardware access are needed.
+
+Rebuild only the OWL executable using linux/prepare-owl.sh, pass both OWL
+tests, then repeat linux/run-awdl.py with the nearby device active. Report
+the OWL RX diagnostic lines and radio totals. The original aggregate
+rejected count is insufficient to distinguish weak RSSI, incompatible
+action version, malformed TLVs and other parser results.

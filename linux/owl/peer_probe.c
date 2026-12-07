@@ -5,12 +5,25 @@
 #include "tx.h"
 #include "rx.h"
 #include "log.h"
+#include "rx_diagnostics.h"
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/random.h>
 
+_Static_assert(RX_OK==0 && RX_IGNORE==1 && RX_IGNORE_FROM_SELF==2 &&
+               RX_IGNORE_NOPROMISC==3 && RX_IGNORE_FAILED_CRC==4 &&
+               RX_IGNORE_RSSI==5 && RX_IGNORE_PEER==6 &&
+               RX_UNEXPECTED_FORMAT==-1 && RX_UNEXPECTED_TYPE==-2 &&
+               RX_UNEXPECTED_VALUE==-3 && RX_TOO_SHORT==-3,
+               "Diagnostic result labels must match pinned OWL");
+
+static void observe_tlv(struct awdl_peer *peer,uint8_t type,const struct buf *value,
+                        struct awdl_state *state,void *arg) {
+  (void)peer; (void)state;
+  rx_diag_tlv(arg,type,(unsigned)buf_len(value));
+}
 static void peer_valid(struct awdl_peer *p,void *arg) {
   (void)p;
   ++*(unsigned *)arg;
@@ -23,14 +36,15 @@ static void init(struct awdl_state *s,struct ieee80211_state *ieee,
   s->peer_cb=peer_valid; s->peer_cb_data=valid;
   ieee80211_init_state(ieee);
 }
-static int parse(struct awdl_state *s,const uint8_t *p,size_t n) {
-  // The radio server emits exactly this radiotap header and action frames.
-  if (n<50 || n>2314 || p[0] || p[1] || p[2]!=10 || p[3] ||
-      p[4]!=0x22 || p[5] || p[6] || p[7] || p[8] || p[10]!=0xd0) return -1;
+static int parse(struct awdl_state *s,const uint8_t *p,size_t n,
+                 struct rx_diagnostics *d) {
+  // Preserve the existing envelope and all upstream parser/RSSI checks.
+  if (!rx_diag_begin(d,p,n,AWDL_VERSION_COMPAT)) return RX_UNEXPECTED_FORMAT;
   const struct buf *b=buf_new_const(p,(int)n);
-  if (!b) return -1;
+  if (!b) { ++d->no_buffer; return RX_UNEXPECTED_VALUE; }
   struct buf *out[16]; struct buf **end=out;
   int r=awdl_rx(b,&end,s);
+  rx_diag_result(d,r);
   for (struct buf **i=out;i<end;++i) buf_free(*i);
   buf_free(b);
   return r;
@@ -41,17 +55,29 @@ static int selftest(void) {
   struct ether_addr ma={{2,1,2,3,4,5}},mb={{2,6,7,8,9,10}};
   unsigned va=0,vb=0;
   init(&a,&ia,&ma,&va);init(&b,&ib,&mb,&vb);
+  struct rx_diagnostics d;rx_diag_init(&d);
+  b.tlv_cb=observe_tlv;b.tlv_cb_data=&d;
   uint8_t tx[65535]={0},rx[65535]={0};
   int n=awdl_init_full_action_frame(tx,&a,&ia,AWDL_ACTION_MIF);
   int ok=n>49 && n<2314 && tx[2]==9 && tx[4]==4;
   if (ok) {
     rx[2]=10;rx[4]=0x22;rx[9]=(uint8_t)-30;
     memcpy(rx+10,tx+9,(size_t)n-9);
-    ok=parse(&b,rx,(size_t)n+1)==RX_OK && vb==1;
+    // Exercise the exact upstream return codes as well as valid discovery.
+    rx[9]=(uint8_t)-100;
+    ok=parse(&b,rx,(size_t)n+1,&d)==RX_IGNORE_RSSI && vb==0;
+    rx[9]=(uint8_t)-30;
+    const uint8_t version=rx[39];
+    rx[39]^=0x80;
+    ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_IGNORE && vb==0;
+    rx[39]=version;
+    ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_OK && vb==1 &&
+       d.result[RX_IGNORE_RSSI+3]==1 && d.result[RX_IGNORE+3]==1 &&
+       d.result[RX_OK+3]==1 && d.header_version_mismatch==1;
   }
   awdl_peers_free(a.peers.peers);awdl_peers_free(b.peers.peers);
   if (!ok) { fprintf(stderr,"OWL generated MIF/parser selftest failed\n"); return 1; }
-  puts("Pinned OWL MIF generation and peer parser PASS");
+  puts("Pinned OWL MIF generation, RSSI/version diagnostics and peer parser PASS");
   return 0;
 }
 static int make_mac(struct ether_addr *mac) {
@@ -107,6 +133,8 @@ int main(int argc,char **argv) {
   struct awdl_state s;struct ieee80211_state ieee;
   unsigned valid=0,parsed=0,sent=0,rejected=0;
   init(&s,&ieee,&self,&valid);
+  struct rx_diagnostics d;rx_diag_init(&d);
+  s.tlv_cb=observe_tlv;s.tlv_cb_data=&d;
   uint64_t start=clock_time_us(),next_psf=start,next_mif=start+55000,next_elect=start+1000000;
   uint64_t last_send=0;
   int failed=0;
@@ -117,7 +145,7 @@ int main(int argc,char **argv) {
       int r=neko_link_recv(fd,&p);
       if (r==0) break;
       if (r<0 || p.header.type!=RADIO_LINK_RX) {failed=1;break;}
-      if (parse(&s,p.payload,p.header.length)==RX_OK) ++parsed;
+      if (parse(&s,p.payload,p.header.length,&d)==RX_OK) ++parsed;
       else ++rejected;
     }
     if (failed) break;
@@ -141,6 +169,9 @@ int main(int argc,char **argv) {
     if (poll(&w,1,5)<0 && errno!=EINTR) {failed=1;break;}
   }
   printf("OWL action TX=%u parsed RX=%u rejected RX=%u valid-peer events=%u\n",sent,parsed,rejected,valid);
+  printf("OWL RSSI filter: threshold=%d dBm grace=%d dB; action version expected=0x%02x\n",
+         (int)s.rssi_threshold,(int)s.rssi_grace,(unsigned)AWDL_VERSION_COMPAT);
+  rx_diag_print(&d,stdout);
   if (valid && parsed) puts("P3c1 OWL peer discovery PASS");
   else puts("P3c1 OWL peer not confirmed (no nearby AWDL peer or incompatible channel/parser)");
   fflush(stdout);
