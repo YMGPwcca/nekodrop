@@ -72,3 +72,12 @@ if(NEKO_BUILD_IWX_CORE)
     add_test(NAME linux_iwx_upstream_selftest COMMAND neko_iwx_upstream_selftest)
   endif()
 endif()
+
+# Guard against conflicts between the imported BSD compatibility types and
+# Linux UAPI headers, including the include order used by Arch libstdc++.
+if(BUILD_TESTING)
+  add_executable(neko_iwx_compat_test tests/iwx_compat_test.cpp)
+  target_include_directories(neko_iwx_compat_test PRIVATE ../iwxradio/src)
+  target_compile_options(neko_iwx_compat_test PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME linux_iwx_compat_types COMMAND neko_iwx_compat_test)
+endif()

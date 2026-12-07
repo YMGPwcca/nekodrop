@@ -9,6 +9,7 @@
 #include <cstring>
 #ifdef __linux__
 #include <endian.h>
+#include <linux/types.h>
 #include <sys/param.h>
 #endif
 
@@ -38,11 +39,15 @@ typedef uint64_t u64;
 typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
+// Linux UAPI already defines these aliases. On x86-64, __u64 and
+// uint64_t can have different C++ types despite identical wire sizes.
+#ifndef __linux__
 typedef uint16_t __le16;
 typedef uint32_t __le32;
 typedef uint64_t __le64;
 typedef uint16_t __be16;
 typedef uint32_t __be32;
+#endif
 typedef uint8_t u_int8_t;
 typedef uint16_t u_int16_t;
 typedef uint32_t u_int32_t;
