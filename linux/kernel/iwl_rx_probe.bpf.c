@@ -109,4 +109,5 @@ int neko_iwl_rx(void *ctx)
     INC(TARGET_OTHER);
     return 0;
 }
-char license[] SEC("license") = "GPL";
+/* Keep the ELF symbol distinct from the BPF license section. */
+char neko_bpf_license[] SEC("license") = "GPL";
