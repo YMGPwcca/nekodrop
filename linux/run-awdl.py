@@ -21,7 +21,14 @@ def main():
     p.add_argument("--data-probe", action="store_true",
                    help="explicit isolated TAP/IPv6 test on channel 6")
     p.add_argument("--peer-ip", help="optional known test peer's link-local IPv6 address")
+    p.add_argument("--mdns-probe", action="store_true",
+                   help="use isolated TAP and browse AirDrop DNS-SD instead of echo")
     args = p.parse_args()
+    if args.mdns_probe and args.peer_ip:
+        p.error("--peer-ip is only for the echo test")
+    if args.mdns_probe:
+        args.data_probe = True
+    probe_kind = "DNS-SD" if args.mdns_probe else "IPv6 echo"
     target = "ff02::1"
     if args.peer_ip:
         try:
@@ -80,8 +87,11 @@ def main():
             try:
                 owl_rc = owl.wait(timeout=7)
             except subprocess.TimeoutExpired:
-                print(f"P3c2 IPv6 echo test: {target}%awdl0", flush=True)
-                ping = tap.ping(target)
+                if args.mdns_probe:
+                    ping = tap.mdns(uid, gid)
+                else:
+                    print(f"P3c2 IPv6 echo test: {target}%awdl0", flush=True)
+                    ping = tap.ping(target)
         owl_rc = owl.wait(timeout=40)
         if ping:
             ping_rc = ping.wait(timeout=10)
@@ -120,11 +130,14 @@ def main():
             except (OSError, subprocess.CalledProcessError) as e:
                 print(f"TAP cleanup failed: {e}", file=sys.stderr)
                 cleanup_ok = False
-            print(f"P3c2 process exits: OWL={owl_rc}, radio/rollback={radio_rc}, IPv6 echo={ping_rc}")
+            print(f"P3c2 process exits: OWL={owl_rc}, radio/rollback={radio_rc}, {probe_kind}={ping_rc}")
             if owl_rc == radio_rc == ping_rc == 0 and cleanup_ok:
-                print("P3c2 kernel IPv6 echo round-trip PASS")
+                if args.mdns_probe:
+                    print("P3c2 AirDrop DNS-SD service observed via AWDL PASS")
+                else:
+                    print("P3c2 kernel IPv6 echo round-trip PASS")
             else:
-                print("P3c2 IPv6 echo round-trip not confirmed; inspect TAP/data counters")
+                print(f"P3c2 {probe_kind} not confirmed; inspect TAP/data counters")
         else:
             print(f"P3c1 process exits: OWL={owl_rc}, radio/rollback={radio_rc}")
     return 0 if cleanup_ok and owl_rc == radio_rc == 0 and (not tap or ping_rc == 0) else 1

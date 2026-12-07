@@ -72,6 +72,14 @@ class TapSession:
         return subprocess.Popen(['ip', 'netns', 'exec', self.name, sys.executable,
                                  '-I', str(helper), self.address, peer])
 
+    def mdns(self, uid, gid):
+        # UDP/5353 needs no root privileges; parse remote DNS in the sandbox.
+        helper = Path(__file__).resolve().with_name('awdl_mdns.py')
+        with self.enter():
+            return subprocess.Popen([sys.executable, '-I', str(helper), self.address],
+                                    user=uid, group=gid, extra_groups=[],
+                                    env={"PATH": os.defpath, "LANG": "C"})
+
     def close(self):
         if self.fd >= 0:
             os.close(self.fd)

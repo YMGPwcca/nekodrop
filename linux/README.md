@@ -438,3 +438,44 @@ matching and syntax tests passed locally. The container lacks CAP_NET_RAW
 and CAP_NET_ADMIN, so the actual socket and TAP path must be verified on
 the target. No Intel-core rebuild is required. The probe is still fixed
 to channel 6, single-MSDU IPv6 and a 20-second session.
+
+### P3c2 AirDrop DNS-SD probe
+
+At d038ae6 all seven OWL tests passed. The source-bound echo helper sent
+three requests and OWL submitted all three; no matching Echo Reply
+arrived. One inbound mDNS frame was received from a known but not yet
+valid AWDL peer and was dropped. Host-source mismatches were zero.
+Do not infer lack of AirDrop support from multicast echo failure.
+
+A small receive queue now holds up to eight eligible direct UDP/5353
+mDNS Ethernet frames from known, incomplete peers for at most two seconds.
+Only the already-filtered local IPv6 unicast or ff02::fb destination is
+eligible. The queue rechecks current peer validity and freshness before
+writing to TAP, retains on temporary backpressure, and discards on expiry
+or peer disappearance. Frames from unknown peers are still dropped.
+OWL peer validity is a protocol readiness check, not cryptographic
+authentication. This does not loosen RSSI, RF, IPv6 or peer checks.
+The separate counters distinguish held/released/expired/missing/full
+from immediate peer-gate drops.
+
+Run the application-layer discovery probe instead of echo:
+
+    bash linux/prepare-owl.sh
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --mdns-probe
+
+The new option implies data-probe mode. After the existing startup
+delay, an unprivileged UDP socket inside the isolated namespace joins
+ff02::fb on awdl0, sends at most three PTR queries for
+_airdrop._tcp.local with explicit source/interface selection, and
+looks for remote live PTR records for the exact service. No service is
+advertised and no peer name, address or payload is printed or persisted.
+A service observation is not necessarily a direct answer to our query,
+proof of a specific phone, or a verified file transfer. Action-only and
+echo tests remain available unchanged in intent.
+
+Nine OWL CTest tests are expected; no Intel-core rebuild is needed.
+The standalone deferred-queue fixture passed GCC Release and ASan/UBSan,
+and bounded DNS parser fixtures and Python syntax checks passed locally.
+Actual TAP/socket/radio integration remains to be validated on CachyOS.
+This is still fixed channel 6, 20 seconds, single-MSDU and bounded TX,
+not the production AirDrop engine.

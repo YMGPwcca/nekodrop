@@ -190,7 +190,7 @@ int main(int argc,char **argv) {
       if (mif) next_mif=now+524288;
       else next_psf=now+(uint64_t)s.psf_interval*1024;
     }
-    if(tap_mode && (data_read(&dp,&s,now)<0 ||
+    if(tap_mode && (data_drain_pending(&dp,&s,now)<0 || data_read(&dp,&s,now)<0 ||
        data_send(&dp,&s,&ieee,fd,now,&last_send)<0)){failed=1;break;}
     struct pollfd w[2]={{fd,POLLIN,0},{dp.fd,POLLIN,0}};
     // A 5ms tick services scheduling and the TAP without busy-looping on a full queue.
@@ -210,7 +210,11 @@ int main(int argc,char **argv) {
     neko_ip_print("host TX kinds",dp.host_kind);
     neko_ip_print("AWDL TX kinds",dp.tx_kind);
     neko_ip_print("AWDL RX kinds",dp.rx_kind);
-    neko_ip_print("peer-gate drop kinds",dp.drop_kind);
+    neko_ip_print("immediate peer-gate drop kinds",dp.drop_kind);
+    unsigned remaining=0;
+    for(unsigned i=0;i<MDNS_PENDING_SLOTS;++i) if(dp.pending.slots[i].len) ++remaining;
+    printf("P3c2 deferred mDNS: held=%u released=%u expired=%u peer-vanished=%u full=%u remaining=%u\n",
+           dp.pending.held,dp.pending.released,dp.pending.expired,dp.pending.missing,dp.pending.full,remaining);
     neko_ip_print("TAP RX kinds",dp.tap_kind);
     if(dp.tx && dp.rx) puts("P3c2 bidirectional IPv6 data reached the TAP");
     else puts("P3c2 IPv6 data exchange not yet confirmed");

@@ -2,6 +2,7 @@
 #pragma once
 #include "awdl_ipv6.h"
 #include "ipv6_probe_diag.h"
+#include "pending_mdns.h"
 #include "awdl_link_wire.h"
 #include "state.h"
 #include "tx.h"
@@ -20,6 +21,7 @@ struct data_entry { size_t len; uint64_t expires; uint8_t frame[NEKO_ETH_MAX]; }
 struct data_probe {
   int fd;
   struct data_entry q[DATA_QUEUE];
+  struct mdns_pending pending;
   unsigned host_tx,tx,rx,invalid,expired,rx_unknown;
   unsigned missing,unvalidated,wrong_source,peak_valid;
   uint8_t local_ip[16];
@@ -52,6 +54,30 @@ static inline int data_probe_init(struct data_probe *d,struct ether_addr *self) 
   neko_eui64(self->ether_addr_octet,d->local_ip);
   d->fd=(int)n; return 1;
 }
+static inline int data_deliver(struct data_probe *d,const uint8_t *eth,size_t len) {
+  ssize_t written;
+  do { written=write(d->fd,eth,len); } while(written<0 && errno==EINTR);
+  if (written<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+  if (written!=(ssize_t)len) return -1;
+  neko_ip_count(d->tap_kind,eth,len);
+  ++d->rx; return 1;
+}
+struct pending_context { struct data_probe *d; struct awdl_state *s; uint64_t now; };
+static inline int data_peer_state(void *arg,const uint8_t *mac) {
+  struct pending_context *ctx=arg;
+  struct ether_addr src;memcpy(src.ether_addr_octet,mac,6);
+  struct awdl_peer *peer=NULL;
+  if(awdl_peer_get(ctx->s->peers.peers,&src,&peer)!=PEERS_OK || !peer ||
+     (ctx->now>=peer->last_update && ctx->now-peer->last_update>=ctx->s->peers.timeout)) return -1;
+  return peer->is_valid ? 1 : 0;
+}
+static inline int data_pending_deliver(void *arg,const uint8_t *eth,size_t len) {
+  return data_deliver(((struct pending_context *)arg)->d,eth,len);
+}
+static inline int data_drain_pending(struct data_probe *d,struct awdl_state *s,uint64_t now) {
+  struct pending_context ctx={d,s,now};
+  return mdns_pending_drain(&d->pending,now,data_peer_state,data_pending_deliver,&ctx);
+}
 static inline int data_rx(struct data_probe *d,struct awdl_state *s,const uint8_t *p,size_t n) {
   uint8_t eth[NEKO_ETH_MAX];
   if (d->fd<0 || n<10 || p[0] || p[1] || p[2]!=10 || p[3] ||
@@ -59,21 +85,23 @@ static inline int data_rx(struct data_probe *d,struct awdl_state *s,const uint8_
   const size_t len=neko_awdl_to_ether(p+10,n-10,s->self_address.ether_addr_octet,eth,sizeof(eth));
   if (!len) { ++d->invalid; return 0; }
   neko_ip_count(d->rx_kind,eth,len);
-  struct ether_addr src;memcpy(src.ether_addr_octet,eth+6,6);
-  struct awdl_peer *peer=NULL;
-  const int status=awdl_peer_get(s->peers.peers,&src,&peer);
-  if (status!=PEERS_OK || !peer || !peer->is_valid) {
-    if (status!=PEERS_OK || !peer) ++d->missing;
-    else ++d->unvalidated;
+  struct pending_context ctx={d,s,clock_time_us()};
+  const int status=data_peer_state(&ctx,eth+6);
+  if (status<=0) {
+    if (status<0) ++d->missing;
+    else {
+      ++d->unvalidated;
+      // An incomplete peer can finish its MIF while mDNS is in flight.
+      // Do not deliver any frame until it becomes currently valid.
+      if(mdns_pending_hold(&d->pending,eth,len,d->local_ip,ctx.now)) return 0;
+    }
     neko_ip_count(d->drop_kind,eth,len);
     ++d->rx_unknown; return 0;
   }
-  ssize_t written;
-  do { written=write(d->fd,eth,len); } while(written<0 && errno==EINTR);
-  if (written<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {++d->invalid;return 0;}
-  if (written!=(ssize_t)len) return -1;
-  neko_ip_count(d->tap_kind,eth,len);
-  ++d->rx; return 0;
+  const int written=data_deliver(d,eth,len);
+  if(written<0) return -1;
+  if(!written) ++d->invalid;
+  return 0;
 }
 static inline int data_read(struct data_probe *d,struct awdl_state *s,uint64_t now) {
   for (unsigned i=0;i<DATA_QUEUE;++i) {
