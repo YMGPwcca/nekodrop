@@ -479,3 +479,54 @@ and bounded DNS parser fixtures and Python syntax checks passed locally.
 Actual TAP/socket/radio integration remains to be validated on CachyOS.
 This is still fixed channel 6, 20 seconds, single-MSDU and bounded TX,
 not the production AirDrop engine.
+
+## P3c3a: discovery-only AirDrop receiver
+
+At 6c5673f the operator passed all nine OWL tests, submitted all eleven
+host IPv6 frames (including three mDNS queries), delivered five remote
+mDNS packets into the unprivileged UDP application, and had zero peer
+or socket drops. No matching AirDrop PTR was observed. This establishes
+the bidirectional link-local data path, not a correlated remote answer
+or the identity of the phone. A sender looking for a receiver need not
+advertise a receiver service. Multicast echo is no longer a prerequisite
+for attempting application-layer discovery.
+
+Fetch the pinned winawdl AirDrop engine (the same 0db7031 commit used
+by NekoDrop upstream) as a regular user:
+
+    bash linux/prepare-airdrop.sh
+
+The script verifies the clean checkout, then uses the real upstream
+DNS-SD record builder, TLS context and Discover identity plist in a
+loopback fixture. No Windows-specific netif functions are called.
+OpenSSL is required; no additional Python package is needed.
+
+Then, at a local console, with your own phone scanning for a recipient:
+
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --discover-probe
+
+The opt-in process runs unprivileged in the isolated AWDL namespace.
+It advertises NekoDrop-Linux using the upstream _airdrop._tcp.local
+PTR/SRV/TXT/AAAA/NSEC record set, a fresh random service ID, 15-second
+TTL, and flags=1019. It listens for bounded mDNS questions and can
+answer multicast or QU unicast requests, using the explicit link-local
+source/interface. A fresh self-signed TLS certificate exists only in
+a temporary directory; the HTTPS server binds the assigned AWDL
+address and port 8771, limits concurrency and requests, and serves only
+POST /Discover using the upstream identity plist. /Ask, /Upload and
+other POSTs are refused. No sender metadata is parsed or persisted,
+no file is accepted, no Apple identity or contacts-only authorization
+is attempted. The test ends within the existing bounded radio session;
+it sends a goodbye and restores iwlwifi as before.
+
+A discovery pass requires a remote /Discover request to be served,
+successful radio/OWL exits and namespace cleanup. An mDNS query alone
+does not establish that a phone displays the laptop; /Discover response
+submission is not yet a file-transfer pass. There is no BLE beacon in
+this initial integration. It remains channel 6 only, 20-second OWL
+session, MTU 1280 and the existing data and action budgets.
+The wrapper was syntax checked and its real IPv6 loopback TCP/TLS
+fixture passed locally with test doubles for the upstream engine APIs.
+Direct GitHub clone was unavailable in the container, so the actual
+pinned engine fixture and over-air discovery must be checked on target.
+No Intel or OWL rebuild is required for this Python-only addition.

@@ -80,6 +80,14 @@ class TapSession:
                                     user=uid, group=gid, extra_groups=[],
                                     env={"PATH": os.defpath, "LANG": "C"})
 
+    def discover(self, uid, gid, engine_dir):
+        helper = Path(__file__).resolve().with_name('awdl_discover.py')
+        with self.enter():
+            return subprocess.Popen([sys.executable, '-I', '-B', str(helper),
+                                     self.address, '--engine-dir', str(engine_dir)],
+                                    user=uid, group=gid, extra_groups=[],
+                                    env={"PATH": os.defpath, "LANG": "C"})
+
     def close(self):
         if self.fd >= 0:
             os.close(self.fd)

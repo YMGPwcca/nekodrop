@@ -23,12 +23,16 @@ def main():
     p.add_argument("--peer-ip", help="optional known test peer's link-local IPv6 address")
     p.add_argument("--mdns-probe", action="store_true",
                    help="use isolated TAP and browse AirDrop DNS-SD instead of echo")
+    p.add_argument("--discover-probe", action="store_true",
+                   help="advertise a discovery-only AirDrop receiver; refuse all transfers")
     args = p.parse_args()
-    if args.mdns_probe and args.peer_ip:
+    if args.mdns_probe and args.discover_probe:
+        p.error("choose --mdns-probe or --discover-probe")
+    if (args.mdns_probe or args.discover_probe) and args.peer_ip:
         p.error("--peer-ip is only for the echo test")
-    if args.mdns_probe:
+    if args.mdns_probe or args.discover_probe:
         args.data_probe = True
-    probe_kind = "DNS-SD" if args.mdns_probe else "IPv6 echo"
+    probe_kind = "HTTPS Discover" if args.discover_probe else "DNS-SD" if args.mdns_probe else "IPv6 echo"
     target = "ff02::1"
     if args.peer_ip:
         try:
@@ -53,6 +57,9 @@ def main():
     owl_bin = root / "build-linux-p0/owl-build/neko_owl_peer_probe"
     if not all(x.is_file() and os.access(x, os.X_OK) for x in (radio_bin, owl_bin)):
         p.error("build the radio and pinned OWL probe before using sudo")
+    engine_dir = root / "build-linux-p0/winawdl-src/airdrop"
+    if args.discover_probe and not all((engine_dir / f).is_file() for f in ("receiver.py", "mdns.py", "transfer.py")):
+        p.error("run linux/prepare-airdrop.sh as your normal user first")
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     radio = owl = ping = None
     tap = TapSession() if args.data_probe else None
@@ -82,7 +89,10 @@ def main():
                 cwd=root, pass_fds=fds, start_new_session=True,
                 user=uid, group=gid, extra_groups=[], env=owl_env)
         b.close()
-        if tap:
+        if args.discover_probe:
+            # Start announcing early enough for a phone scanning the 20s session.
+            ping = tap.discover(uid, gid, engine_dir)
+        elif tap:
             # Give OWL time to discover peers and synchronize. No host routes.
             try:
                 owl_rc = owl.wait(timeout=7)
@@ -132,7 +142,9 @@ def main():
                 cleanup_ok = False
             print(f"P3c2 process exits: OWL={owl_rc}, radio/rollback={radio_rc}, {probe_kind}={ping_rc}")
             if owl_rc == radio_rc == ping_rc == 0 and cleanup_ok:
-                if args.mdns_probe:
+                if args.discover_probe:
+                    print("P3c3 remote HTTPS AirDrop Discover served via AWDL PASS")
+                elif args.mdns_probe:
                     print("P3c2 AirDrop DNS-SD service observed via AWDL PASS")
                 else:
                     print("P3c2 kernel IPv6 echo round-trip PASS")
