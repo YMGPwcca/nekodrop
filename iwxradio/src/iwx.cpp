@@ -25,6 +25,10 @@
 #include "iwxreg.h"
 #include "iwx_channel.h"
 #include "iwx_soc.h"
+#ifdef __linux__
+#include "linux_radio_probe.h"
+#include "crypto.h"
+#endif
 
 namespace {
 
@@ -1360,12 +1364,82 @@ bool IwxDevice::run_init_sequence(std::string &error) {
 }
 
 #ifdef __linux__
+// P3a: real upstream PHY/MAC/binding/queue, receive only at the host.
+// Deliberately do not send a frame, scan, associate, or retain packet data.
+bool IwxDevice::linux_radio_rx(std::string &error) {
+  static_assert(IWX_NVM_CHANNEL_VALID == 1 && IWX_NVM_CHANNEL_ACTIVE == 8);
+  if (!healthy() || !_lar_enabled || _current_mcc.empty()) {
+    error = "no usable firmware regulatory state"; return false;
+  }
+  std::vector<uint8_t> channels;
+  for (uint8_t ch : {uint8_t(6), uint8_t(1), uint8_t(11)}) {
+    if (linux_radio_test_channel(ch, channel_flags(ch))) channels.push_back(ch);
+  }
+  if (channels.empty()) { error = "no permitted 2.4 GHz test channel"; return false; }
+
+  // A fresh locally administered unicast listener address avoids the old
+  // association's address; it is not a replacement for the corrected NVM MAC.
+  std::array<uint8_t,6> address{};
+  if (!crypto::random_bytes(address.data(), address.size())) {
+    error = "listener address RNG failed"; return false;
+  }
+  address[0] = static_cast<uint8_t>((address[0] | 2) & ~1);
+  _log("P3a RX: starting upstream listener at 20 MHz; no host frame TX");
+  uint64_t beacons = 0, frames = 0;
+  for (size_t i = 0; i < channels.size(); ++i) {
+    const uint8_t ch = channels[i];
+    check_health();
+    if (!healthy() || !linux_radio_test_channel(ch, channel_flags(ch))) {
+      error = "firmware or channel no longer usable"; return false;
+    }
+    const uint32_t gp = rd(IWX_CSR_GP_CNTRL);
+    if (gp == UINT32_MAX || !(gp & IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW)) {
+      error = "radio switch unavailable or off"; return false;
+    }
+    if (!(i == 0 ? start_monitor(ch,20,address.data()) : set_channel(ch,20))) {
+      error = "listener channel setup failed: " + std::to_string(ch); return false;
+    }
+    if (!_phy_added || !_mac_added || !_binding_added || !_sta_added || !_queue_enabled) {
+      error = "incomplete listener contexts"; return false;
+    }
+    // Value-owned counter survives exceptions without a dangling callback.
+    auto counts = std::make_shared<LinuxRxCounts>();
+    set_rx_handler([counts,ch](const RxFrame &f) {
+      counts->observe(ch,f.channel,f.data,f.len);
+    });
+    const uint64_t until = now_us() + 4000000;
+    while (now_us() < until && healthy()) {
+      check_health();
+      if (!healthy()) break;
+      if (poll() == 0) delay_us(100);
+    }
+    set_rx_handler({});
+    check_health();
+    _log("P3a RX ch" + std::to_string(ch) + ": frames=" + std::to_string(counts->frames) +
+         " beacons=" + std::to_string(counts->beacons) +
+         " other-channel=" + std::to_string(counts->off_channel));
+    frames += counts->frames;
+    beacons += counts->beacons;
+    if (!healthy() || _cmdq.queued || _dataq.queued || _tx_stats.submitted ||
+        std::any_of(_cmd_slots.begin(), _cmd_slots.end(), [](const CmdSlot &s) { return s.pending; })) {
+      error = "firmware/queue health failed during RX"; return false;
+    }
+  }
+  if (!beacons) {
+    error = "RX inconclusive: no broadcast beacons on permitted test channels";
+    return false;
+  }
+  _log("P3a over-air RX PASS: " + std::to_string(beacons) + " beacons in " +
+       std::to_string(frames) + " frames, zero host TX submissions");
+  return true;
+}
+
 // P2a: exercise the real upstream identification, firmware parser and RX/TX
-// ring allocator. Explicit Boot and Init modes progress through ALIVE and NVM.
+// ring allocator. Explicit modes progress through ALIVE, NVM and radio RX.
 bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmware_dir,
                               std::string &error, LinuxProbeMode mode) {
   if (mode != LinuxProbeMode::Prepare && mode != LinuxProbeMode::Boot &&
-      mode != LinuxProbeMode::Init) {
+      mode != LinuxProbeMode::Init && mode != LinuxProbeMode::RadioRx) {
     error = "invalid Linux probe mode";
     return false;
   }
@@ -1424,7 +1498,9 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
   };
   bool ok = prepare();
   if (ok && mode != LinuxProbeMode::Prepare) {
-    _log(mode == LinuxProbeMode::Init ?
+    _log(mode == LinuxProbeMode::RadioRx ?
+         "P3a: firmware INIT then over-air listener RX; no host frame TX" :
+         mode == LinuxProbeMode::Init ?
          "P2c: firmware ALIVE/PNVM/INIT/NVM probe; no station, monitor or frame TX" :
          "P2b: firmware ALIVE/PNVM probe; no station, monitor or frame TX");
     if (!_proxy.begin_linux_boot(error)) {
@@ -1444,7 +1520,7 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
         _log("P2b ALIVE confirmed by RX DMA");
         _log(_pnvm_done ? "P2b PNVM_INIT_COMPLETE confirmed" :
                          "P2b PNVM skipped by upstream (no SKU ID)");
-        if (mode == LinuxProbeMode::Init) {
+        if (mode == LinuxProbeMode::Init || mode == LinuxProbeMode::RadioRx) {
           _open = true; // same point in the lifecycle as upstream open()
           check_health();
           if (!healthy() || !run_init_sequence(error)) {
@@ -1478,7 +1554,11 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
             }
           }
         }
-        // Neither boot mode creates a listener, station or scan.
+        if (ok && mode == LinuxProbeMode::RadioRx && !linux_radio_rx(error)) {
+          if (!_proxy.failed() && !healthy()) dump_error_tables();
+          ok = false;
+        }
+        // No station association or host data transmission in these probes.
       }
       if (!stop() || _proxy.failed()) {
         _log("upstream stop reported a failure; proceeding to mandatory VFIO FLR");
@@ -1727,6 +1807,15 @@ int IwxDevice::nvm_get() {
   /* The MAC address strapped by the platform (iwx_set_mac_addr_from_csr). */
   const uint32_t addr_base = bz() ? IWX_CSR_ADDR_BASE_BZ : IWX_CSR_ADDR_BASE;
   const uint32_t a0 = rd(addr_base + 8), a1 = rd(addr_base + 12);
+#ifdef __linux__
+  // Match Linux iwlwifi's CSR MAC layout; the second register uses low 16 bits.
+  _hw_addr = linux_csr_mac(a0, a1);
+  if (!linux_valid_mac(_hw_addr)) {
+    const uint32_t b0 = rd(addr_base), b1 = rd(addr_base + 4);
+    _hw_addr = linux_csr_mac(b0, b1);
+  }
+  if (_proxy.failed() || !linux_valid_mac(_hw_addr)) return EIO;
+#else
   _hw_addr = {uint8_t(a0 >> 24), uint8_t(a0 >> 16), uint8_t(a0 >> 8), uint8_t(a0),
               uint8_t(a1 >> 24), uint8_t(a1 >> 16)};
   if ((_hw_addr[0] & 1) || std::all_of(_hw_addr.begin(), _hw_addr.end(), [](uint8_t b) { return b == 0; })) {
@@ -1734,6 +1823,7 @@ int IwxDevice::nvm_get() {
     _hw_addr = {uint8_t(b0 >> 24), uint8_t(b0 >> 16), uint8_t(b0 >> 8), uint8_t(b0),
                 uint8_t(b1 >> 24), uint8_t(b1 >> 16)};
   }
+#endif
   char line[160];
   plat_snprintf(line, sizeof(line),
                 "NVM: tx antennas 0x%x, rx antennas 0x%x, LAR %s, address %02x:%02x:%02x:%02x:%02x:%02x",
@@ -1790,11 +1880,20 @@ int IwxDevice::update_mcc(const std::string &alpha2, int source, std::string *go
   std::string summary = "regulatory: asked " + alpha2 + " (source " + std::to_string(cmd.source_id) +
                         "), firmware says " + domain + " (source " + std::to_string(resp_source) +
                         ", status " + std::to_string(status) + "):";
+#ifdef __linux__
+  // Discard stale flags when a new regulatory reply arrives.
+  std::fill(std::begin(_chan_flags), std::end(_chan_flags), 0u);
+#endif
   for (uint32_t i = 0; i < n && i < nitems(kNvmChannels); i++) {
     const uint8_t ch = kNvmChannels[i];
-    if (ch != 6 && ch != 36 && ch != 44 && ch != 149) continue;
     const uint32_t flags = le32toh(channels[i]);
+#ifdef __linux__
     _chan_flags[ch] = flags;
+    if (ch != 1 && ch != 6 && ch != 11 && ch != 36 && ch != 44 && ch != 149) continue;
+#else
+    if (ch != 6 && ch != 36 && ch != 44 && ch != 149) continue;
+    _chan_flags[ch] = flags;
+#endif
     summary += " ch" + std::to_string(ch) + "=" +
                (!(flags & IWX_NVM_CHANNEL_VALID) ? "off"
                 : (flags & IWX_NVM_CHANNEL_ACTIVE) ? "active"

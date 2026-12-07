@@ -60,7 +60,7 @@ public:
   /* Opens the card, boots its firmware and runs the init sequence. */
   bool open(const Options &options, std::string &error);
 #ifdef __linux__
-  // Read-only by default. Boot and Init are separate explicit hardware probes.
+  // Read-only by default. Boot, Init and RadioRx are explicit hardware probes.
   bool prepare_linux(const std::string &bdf, const std::string &firmware_dir,
                      std::string &error, LinuxProbeMode mode = LinuxProbeMode::Prepare);
 #endif
@@ -321,6 +321,9 @@ private:
   bool load_firmware(std::string &error);
   bool load_pnvm();
   bool run_init_sequence(std::string &error);
+#ifdef __linux__
+  bool linux_radio_rx(std::string &error);
+#endif
   void set_ltr();
 
   /* Firmware commands */

@@ -183,5 +183,34 @@ and a one-second idle health check before normal stop and mandatory FLR.
 The upstream NVM log includes the card's MAC; redact it when sharing logs
 if desired. The entire mapped arena stays pinned until VFIO close.
 
-P2c has not yet been validated on physical hardware. This does not establish
-AirDrop, actual 802.11 frame exchange, or concurrent internet connectivity.
+P2c result for commit 817cbe0 on the target AX210: nine offline tests passed,
+INIT_COMPLETE received, eight commands completed with zero pending, TX/RX
+antenna masks 0x3, LAR on, domain 00, idle health and both FLRs passed.
+The reported MAC ended in 00:00; P3a corrects the CSR MAC decode. This
+does not yet establish AirDrop or concurrent internet connectivity.
+
+## P3a: over-air listener RX
+
+Build with NEKO_BUILD_IWX_CORE=ON and pass all ten offline tests, then
+verify the pinned firmware. Use a local terminal and alternate internet
+connection; this test disconnects Wi-Fi and starts the Intel firmware.
+
+    sudo bash linux/vfio-smoke.sh --accept-radio-rx 0000:c0:00.0 ./build-linux-p0/neko_iwx_prepare
+
+The probe reuses the full upstream INIT path, then starts the real listener
+PHY/MAC/binding/monitor station and queue on permitted 2.4 GHz channels
+(6, 1, 11, 20 MHz) for four seconds each. Both VALID and ACTIVE firmware
+flags are required; no regulatory override is made. It counts CRC-validated
+frames and broadcast beacons only, retains no capture or SSIDs/addresses,
+and requires a beacon to declare success. A quiet channel is inconclusive,
+not proof of broken hardware. A nearby test AP on an allowed channel is
+recommended. The application submits no frame TX, active scan or association;
+the firmware's automatic radio behavior has not been independently measured.
+The same timeout, stop, FLR and rollback procedure as P2b/P2c applies.
+
+For Linux AX210 the CSR MAC decode now takes the final two bytes from the
+low half of the second register, consistent with Linux iwlwifi
+(iwl_flip_hw_address in iwl-nvm-parse.c). Windows behavior is unchanged.
+Compare the NVM MAC locally with ethtool -P wlan0 before running the test;
+the actual permanent address need not be shared. Hardware RX and corrected
+MAC identity remain to be confirmed; host frame TX is the next stage.
