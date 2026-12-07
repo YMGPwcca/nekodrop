@@ -109,3 +109,17 @@ if(BUILD_TESTING)
   target_compile_options(neko_linux_radio_tx_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME linux_radio_tx_policy COMMAND neko_linux_radio_tx_test)
 endif()
+
+# Separate process boundary: the GPL-3.0-or-later OWL library is built
+# independently in linux/owl, not linked into the GPL-2.0-only radio.
+if(NEKO_BUILD_IWX_CORE)
+  target_sources(neko_iwx_core PRIVATE awdl_link.cpp)
+  target_include_directories(neko_iwx_core PRIVATE .)
+  target_include_directories(neko_iwx_prepare PRIVATE .)
+endif()
+if(BUILD_TESTING)
+  add_executable(neko_awdl_link_test tests/awdl_link_test.cpp)
+  target_include_directories(neko_awdl_link_test PRIVATE . ../iwxradio/src)
+  target_compile_options(neko_awdl_link_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME linux_awdl_link_policy COMMAND neko_awdl_link_test)
+endif()

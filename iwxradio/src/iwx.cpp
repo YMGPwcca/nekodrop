@@ -1560,12 +1560,15 @@ bool IwxDevice::linux_radio_tx(std::string &error) {
 // P2a: exercise the real upstream identification, firmware parser and RX/TX
 // ring allocator. Explicit modes progress through ALIVE, NVM and radio RX/TX.
 bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmware_dir,
-                              std::string &error, LinuxProbeMode mode) {
+                              std::string &error, LinuxProbeMode mode, int link_fd) {
   if (mode != LinuxProbeMode::Prepare && mode != LinuxProbeMode::Boot &&
       mode != LinuxProbeMode::Init && mode != LinuxProbeMode::RadioRx &&
-      mode != LinuxProbeMode::RadioTx) {
+      mode != LinuxProbeMode::RadioTx && mode != LinuxProbeMode::AwdlLink) {
     error = "invalid Linux probe mode";
     return false;
+  }
+  if (mode == LinuxProbeMode::AwdlLink && link_fd < 3) {
+    error = "AWDL requires a private radio socket"; return false;
   }
   if (_proxy.is_open() || !_rx_bufs.empty() || !_fw.raw.empty()) {
     error = "use a fresh IwxDevice for the Linux preparation probe";
@@ -1622,7 +1625,9 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
   };
   bool ok = prepare();
   if (ok && mode != LinuxProbeMode::Prepare) {
-    _log(mode == LinuxProbeMode::RadioTx ?
+    _log(mode == LinuxProbeMode::AwdlLink ?
+         "P3c1: firmware INIT then real OWL AWDL action exchange" :
+         mode == LinuxProbeMode::RadioTx ?
          "P3b: firmware INIT then bounded test-hotspot TX/RX" :
          mode == LinuxProbeMode::RadioRx ?
          "P3a: firmware INIT then over-air listener RX; no host frame TX" :
@@ -1647,7 +1652,7 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
         _log(_pnvm_done ? "P2b PNVM_INIT_COMPLETE confirmed" :
                          "P2b PNVM skipped by upstream (no SKU ID)");
         if (mode == LinuxProbeMode::Init || mode == LinuxProbeMode::RadioRx ||
-            mode == LinuxProbeMode::RadioTx) {
+            mode == LinuxProbeMode::RadioTx || mode == LinuxProbeMode::AwdlLink) {
           _open = true; // same point in the lifecycle as upstream open()
           check_health();
           if (!healthy() || !run_init_sequence(error)) {
@@ -1686,6 +1691,10 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
           ok = false;
         }
         if (ok && mode == LinuxProbeMode::RadioTx && !linux_radio_tx(error)) {
+          if (!_proxy.failed() && !healthy()) dump_error_tables();
+          ok = false;
+        }
+        if (ok && mode == LinuxProbeMode::AwdlLink && !linux_awdl_link(link_fd,error)) {
           if (!_proxy.failed() && !healthy()) dump_error_tables();
           ok = false;
         }

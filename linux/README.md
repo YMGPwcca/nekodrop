@@ -249,3 +249,46 @@ The existing 45-second timeout, VFIO reset, IOMMU isolation, and recovery
 FLR/rebind apply. This active hardware test and integrated build have not
 yet been validated on the target. Passing it would verify management
 frame TX/RX, not yet AWDL, AirDrop, or concurrent Wi-Fi.
+
+P3b result for commit 068fa72: 11/11 offline tests passed; the operator's
+test hotspot was found on channel 11; one TX submitted/completed successfully,
+one matching Probe Response received, and normal FLR and iwlwifi rebind
+completed. This verifies over-air management TX/RX on the target AX210.
+
+## P3c1: real OWL AWDL action exchange over radio_link v3
+
+The radio continues to use the upstream Intel core. OWL is a separate
+GPL-3.0-or-later executable, built from the exact OWL commit
+da255a70f221784c836d943dd3f243bc798f223b referenced by NekoDrop's pinned
+winawdl submodule. A private inherited AF_UNIX SOCK_SEQPACKET socketpair
+carries the existing radio_link v3 header and payload (one record per
+datagram; no Windows pipe or SHM). The supervisor drops OWL to the invoking
+user's UID/GID before executing it. No public listening socket is created.
+
+Build the radio with NEKO_BUILD_IWX_CORE=ON and pass its twelve offline
+tests. Then, as a normal user, fetch/build the pinned OWL source and run
+its real MIF generator/parser self-test:
+
+    bash linux/prepare-owl.sh
+
+At a local terminal with alternate internet, optionally open AirDrop on
+a nearby Apple device you own (Everyone for 10 Minutes), and run:
+
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0
+
+This test uses channel 6 at 20 MHz only, requires firmware VALID and
+ACTIVE flags and an enabled radio, and exchanges the OWL library's real
+broadcast PSF/MIF frames for about twenty seconds. Only bounded, correctly
+framed AWDL action traffic with the session's source address is allowed.
+It does not transmit data frames, enable a TAP, start IPv6 or expose an
+AirDrop service. The OWL parser reports valid peer events independently
+from radio TX completions. With no Apple peer, a clean transport/TX result
+is useful but is not an AWDL discovery pass. No packet capture is saved.
+
+The root supervisor waits for the radio wrapper to restore iwlwifi.
+Existing VFIO isolation, timeout, stop, final FLR and recovery FLR apply.
+The independent socket/policy fixture was tested with GCC C++20 and
+ASan/UBSan; the pinned OWL build and actual radio exchange have not yet
+been run on the target. The legacy OWL parser is experimental and is
+not security audited. P3c2 will require the full OWL scheduler and Linux
+TAP/IPv6 data plane before integrating the AirDrop application.

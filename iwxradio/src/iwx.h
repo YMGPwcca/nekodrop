@@ -62,7 +62,8 @@ public:
 #ifdef __linux__
   // Read-only by default. Boot, Init and RadioRx are explicit hardware probes.
   bool prepare_linux(const std::string &bdf, const std::string &firmware_dir,
-                     std::string &error, LinuxProbeMode mode = LinuxProbeMode::Prepare);
+                     std::string &error, LinuxProbeMode mode = LinuxProbeMode::Prepare,
+                     int link_fd = -1);
 #endif
   /* Adds the PHY/MAC/binding/station/queue for monitoring on `channel`
    * (1-14 or a 5 GHz number) at `width_mhz` (20, 40 or 80). `address` is the
@@ -324,6 +325,7 @@ private:
 #ifdef __linux__
   bool linux_radio_rx(std::string &error);
   bool linux_radio_tx(std::string &error);
+  bool linux_awdl_link(int fd, std::string &error);
 #endif
   void set_ltr();
 

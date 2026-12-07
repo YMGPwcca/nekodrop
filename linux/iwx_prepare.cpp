@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "iwx.h"
 #include "plat.h"
+#include "awdl_link_wire.h"
+#include <climits>
+#include <cstdlib>
 #include <iostream>
 #include <string_view>
 
@@ -38,6 +41,7 @@ int main(int argc, char **argv) {
         d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::Init) ||
         d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::RadioRx) ||
         d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::RadioTx) ||
+        d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::AwdlLink) ||
         d.prepare_linux("invalid",default_dir,error,static_cast<LinuxProbeMode>(99))) return 1;
     if (check_firmware("/dev/null",error)) return 1;
     std::cout << "IwxDevice core link and fail-closed checks PASS\n";
@@ -50,11 +54,23 @@ int main(int argc, char **argv) {
     }
   } else if (argc == 3 && linux_probe_mode(argv[1])) {
     const auto mode = *linux_probe_mode(argv[1]);
+    int link_fd=-1;
+    if (mode==LinuxProbeMode::AwdlLink) {
+      const char *s=std::getenv("NEKO_RADIO_FD");
+      char *end=nullptr; errno=0;
+      const long n=s?std::strtol(s,&end,10):-1;
+      if (!s || errno || !end || *end || n<3 || n>INT_MAX || !neko_link_valid_fd(static_cast<int>(n))) {
+        std::cerr << "Use linux/run-awdl.py for an inherited AWDL socket\n"; return 2;
+      }
+      link_fd=static_cast<int>(n);
+    }
     // Verify the files before opening the explicitly bound card.
     if (check_firmware(default_dir,error)) {
       IwxDevice d(log);
-      if (d.prepare_linux(argv[2],default_dir,error,mode)) {
-        if (mode == LinuxProbeMode::RadioTx)
+      if (d.prepare_linux(argv[2],default_dir,error,mode,link_fd)) {
+        if (mode == LinuxProbeMode::AwdlLink)
+          std::cout << "Intel AWDL action link probe PASS (peer status separate)\n";
+        else if (mode == LinuxProbeMode::RadioTx)
           std::cout << "Intel radio TX/RX probe PASS (test hotspot response verified)\n";
         else if (mode == LinuxProbeMode::RadioRx)
           std::cout << "Intel radio RX probe PASS (no host TX submitted)\n";
@@ -68,7 +84,7 @@ int main(int argc, char **argv) {
       }
     }
   } else {
-    std::cerr << "usage: neko_iwx_prepare --self-test | --firmware-check [dir] | --probe BDF | --boot BDF | --init BDF | --radio-rx BDF | --radio-tx BDF\n";
+    std::cerr << "usage: neko_iwx_prepare --self-test | --firmware-check [dir] | --probe BDF | --boot BDF | --init BDF | --radio-rx BDF | --radio-tx BDF | --awdl-link BDF\n";
     return 2;
   }
   std::cerr << "FAIL: " << error << '\n'; return 1;

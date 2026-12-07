@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# OWL commit used by NekoDrop's pinned winawdl dependency.
+set -Eeuo pipefail
+[[ $EUID != 0 ]] || { echo 'Build OWL as your normal user, not root' >&2; exit 2; }
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+pin=da255a70f221784c836d943dd3f243bc798f223b
+src="$root/build-linux-p0/owl-src"
+build="$root/build-linux-p0/owl-build"
+mkdir -p -- "$root/build-linux-p0"
+if [[ ! -e $src ]]; then
+  git init "$src"
+  git -C "$src" remote add origin https://github.com/seemoo-lab/owl.git
+  git -C "$src" fetch --depth=1 origin "$pin"
+  git -C "$src" checkout --detach FETCH_HEAD
+fi
+[[ $(git -C "$src" rev-parse HEAD) == "$pin" && -z $(git -C "$src" status --porcelain --untracked-files=all) ]] ||
+  { echo 'OWL source is not the clean pinned commit; refusing to build' >&2; exit 1; }
+cmake -S "$root/linux/owl" -B "$build" -DCMAKE_BUILD_TYPE=Release -DOWL_SOURCE_DIR="$src"
+cmake --build "$build" -j"$(nproc)"
+ctest --test-dir "$build" --output-on-failure
