@@ -239,6 +239,9 @@ void IwxDevice::sw_reset() {
 }
 
 void IwxDevice::ring_rx_doorbell(unsigned idx) {
+#ifdef __linux__
+  plat_fence(); // publish DMA descriptors before the MMIO doorbell
+#endif
   if (bz()) wr(IWX_HBUS_TARG_WRPTR, idx | IWX_HBUS_TARG_WRPTR_RX_Q(0));
   else wr(IWX_RFH_Q0_FRBDCB_WIDX_TRG, idx);
 }
@@ -975,6 +978,9 @@ bool IwxDevice::load_firmware(std::string &error) {
   }
 
   _alive_seen = _alive_ok = false;
+#ifdef __linux__
+  plat_fence(); // publish boot context and firmware buffers before DMA
+#endif
   if (gen3()) {
     wr(IWX_CSR_CTXT_INFO_ADDR, static_cast<uint32_t>(_ctxt_info.pa));
     wr(IWX_CSR_CTXT_INFO_ADDR + 4, static_cast<uint32_t>(_ctxt_info.pa >> 32));
@@ -1201,6 +1207,9 @@ bool IwxDevice::load_pnvm() {
   }
   _pnvm_raw.clear();
   _pnvm_done = false;
+#ifdef __linux__
+  plat_fence();
+#endif
   if (nic_lock()) {
     write_umac_prph(IWX_UREG_DOORBELL_TO_ISR6, IWX_UREG_DOORBELL_TO_ISR6_PNVM);
     nic_unlock();
@@ -1344,9 +1353,9 @@ bool IwxDevice::run_init_sequence(std::string &error) {
 
 #ifdef __linux__
 // P2a: exercise the real upstream identification, firmware parser and RX/TX
-// ring allocator. No NIC start, device DMA, firmware load or radio operations.
+// ring allocator. Explicit boot mode additionally starts firmware up to ALIVE/PNVM.
 bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmware_dir,
-                              std::string &error) {
+                              std::string &error, bool boot) {
   if (_proxy.is_open() || !_rx_bufs.empty() || !_fw.raw.empty()) {
     error = "use a fresh IwxDevice for the Linux preparation probe";
     return false;
@@ -1400,11 +1409,40 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
          std::to_string(_dma.pages_locked()));
     return true;
   };
-  const bool ok = prepare();
-  // In this phase PCI bus mastering is off throughout. Close the proxy
-  // before the DMA arena can be destroyed. No upstream start/stop needed.
+  bool ok = prepare();
+  if (ok && boot) {
+    _log("P2b: firmware ALIVE/PNVM probe; no station, monitor or frame TX");
+    if (!_proxy.begin_linux_boot(error)) {
+      ok = false;
+    } else {
+      _trace_packets = 24;
+      if (!start_hw() || _proxy.failed()) {
+        error = "AX210 hardware start failed"; ok = false;
+      } else if (!(rd(IWX_CSR_GP_CNTRL) & IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW)) {
+        error = "hardware RF kill active; refusing firmware boot"; ok = false;
+      } else if (!load_firmware(error) || !_alive_seen || !_alive_ok ||
+                 _fw_error || _proxy.failed()) {
+        if (error.empty()) error = "firmware ALIVE/PNVM validation failed";
+        if (!_proxy.failed()) dump_error_tables();
+        ok = false;
+      } else {
+        _log("P2b ALIVE confirmed by RX DMA");
+        _log(_pnvm_done ? "P2b PNVM_INIT_COMPLETE confirmed" :
+                         "P2b PNVM skipped by upstream (no SKU ID)");
+        // Deliberately do not call run_init_sequence() or start_monitor().
+      }
+      if (!stop() || _proxy.failed()) {
+        _log("upstream stop reported a failure; proceeding to mandatory VFIO FLR");
+        if (error.empty()) error = "upstream stop failed";
+        ok = false;
+      }
+    }
+  }
+  // VFIO closes the function before releasing the IOMMU mappings, including
+  // the explicit FLR/BME checks whenever boot was attempted.
   if (!_proxy.close_linux()) {
-    error = "VFIO cleanup failed";
+    error += (error.empty() ? "" : "; ");
+    error += "VFIO cleanup failed";
     return false;
   }
   return ok;
@@ -3484,6 +3522,9 @@ int IwxDevice::poll() {
    *    the card is told only about those before the oldest one in use. */
   for (unsigned hw = closed(); _rx_cur != hw && handled < int(IWX_RX_MQ_RING_COUNT); hw = closed()) {
     const unsigned pos = _rx_cur;
+#ifdef __linux__
+    plat_fence(); // observe device DMA after the published RX producer index
+#endif
     unsigned idx = pos;
     if (bz()) {
       const auto *cq = reinterpret_cast<const iwx_rx_completion_desc_bz *>(_rx_used.va);

@@ -127,3 +127,35 @@ No firmware is started; no radio frames are sent or received. The complete
 core build and the physical ring preparation require validation on the
 target system. If any stage fails, collect the exact compiler/probe output
 and do not attempt a firmware boot until the failure is resolved.
+
+## P2b: experimental AX210 firmware ALIVE/PNVM
+
+The previous P0/P1/P2a probes remain read-only. The new active test is explicit,
+restricted to the same isolated AX210 VFIO function with FLR-only reset,
+coherent DMA, and the verified MSI-X geometry. It uses the real upstream
+start_hw() and load_firmware() code. A successful test consumes the firmware's
+ALIVE notification through RX DMA and, when the firmware reports a SKU, its
+PNVM_INIT_COMPLETE notification. It does not run the remaining INIT sequence,
+create a monitor or station, associate to an AP, or intentionally transmit
+radio frames.
+
+Build with NEKO_BUILD_IWX_CORE=ON, run all eight tests, and verify the pinned
+firmware with prepare-ax210-firmware.sh and neko_iwx_prepare --firmware-check.
+Run from a local console only, on an idle machine with an alternate network
+connection and no suspend during the test:
+
+    sudo bash linux/vfio-smoke.sh --accept-firmware-boot 0000:c0:00.0 ./build-linux-p0/neko_iwx_prepare
+
+Unlike P2a this enables PCI bus mastering and device DMA. Writes are gated
+until a DMA arena is mapped and a VFIO reset has succeeded. Only the expected
+AX210 stop contract arms BME; the MSI-X vector table and PBA remain excluded.
+The wrapper limits runtime (45s plus 5s kill grace), and the normal path stops
+the radio, clears BME, and resets via VFIO before unmapping. On exit the
+wrapper also requests sysfs FLR before rebind; if this fails it leaves the
+card with VFIO instead of automatically handing it to iwlwifi. Reboot locally
+if recovery fails or the machine hangs. SIGKILL, kernel faults and power loss
+are not covered by a userspace guarantee: crash cleanup relies on VFIO and
+the IOMMU. No persistent driver configuration is installed.
+
+Hardware boot, device DMA and rollback after an active boot have not yet
+been verified. Do not treat an offline policy test as a hardware safety proof.

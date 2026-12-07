@@ -57,9 +57,9 @@ public:
   /* Opens the card, boots its firmware and runs the init sequence. */
   bool open(const Options &options, std::string &error);
 #ifdef __linux__
-  // Read-only hardware identification and CPU-side ring preparation.
+  // Read-only identification/rings by default; explicit boot stops at ALIVE/PNVM.
   bool prepare_linux(const std::string &bdf, const std::string &firmware_dir,
-                     std::string &error);
+                     std::string &error, bool boot = false);
 #endif
   /* Adds the PHY/MAC/binding/station/queue for monitoring on `channel`
    * (1-14 or a 5 GHz number) at `width_mhz` (20, 40 or 80). `address` is the

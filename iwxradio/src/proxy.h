@@ -30,6 +30,7 @@ public:
 #ifdef __linux__
   bool open_bdf(const std::string &bdf, std::string &error);
   bool close_linux() noexcept;
+  bool begin_linux_boot(std::string &error);
 #endif
   bool is_open() const { return _handle != nullptr; }
 

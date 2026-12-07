@@ -32,24 +32,71 @@ bool RegProxy::close_linux() noexcept {
   _linux_session.reset();
   return ok;
 }
+bool RegProxy::begin_linux_boot(std::string &error) {
+  if (!_linux_session || _failed) { error = "VFIO session unavailable"; return false; }
+  try { _linux_session->begin_boot(); return true; }
+  catch (const std::exception &e) { error = e.what(); _failed = true; return false; }
+}
 bool RegProxy::batch(std::vector<RegOp> &ops) {
   if (!_linux_session || _failed || ops.empty()) return false;
-  for (const auto &op : ops) if (op.kind != 0 || !neko::vfio::register_access(_bar_len, op.offset, 4)) {
+  const bool active = _linux_session->boot_writes();
+  for (const auto &op : ops) {
+    if (op.kind > 3 || (op.kind != 0 && !active) ||
+        !neko::vfio::register_access(_bar_len, op.offset, 4, active)) {
+      std::cerr << "VFIO rejected register operation at 0x" << std::hex << op.offset << std::dec << '\n';
+      _failed = true; return false;
+    }
+  }
+  try {
+    for (auto &op : ops) {
+      if (op.kind == 0) op.value = _linux_session->read32(op.offset);
+      else {
+        uint32_t value = op.value;
+        if (op.kind == 2) value = _linux_session->read32(op.offset) | op.value;
+        if (op.kind == 3) value = _linux_session->read32(op.offset) & ~op.value;
+        _linux_session->write_register(op.offset, value, 4);
+      }
+    }
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "VFIO register batch failed: " << e.what() << '\n';
     _failed = true; return false;
   }
-  try { for (auto &op : ops) op.value = _linux_session->read32(op.offset); return true; }
-  catch (...) { _failed = true; return false; }
 }
 uint32_t RegProxy::read32(uint32_t off) {
   std::vector<RegOp> ops{{off, 0, 0}};
   return batch(ops) ? ops[0].value : UINT32_MAX;
 }
-// Intentionally fail closed until device stop/reset and DMA lifecycle are validated.
-void RegProxy::write32(uint32_t, uint32_t) { _failed = true; }
-void RegProxy::write8(uint32_t, uint8_t) { _failed = true; }
-void RegProxy::set_bits(uint32_t, uint32_t) { _failed = true; }
-void RegProxy::clear_bits(uint32_t, uint32_t) { _failed = true; }
-bool RegProxy::set_close_ops(const std::vector<RegOp> &ops) { return is_open() && !_failed && ops.empty(); }
+void RegProxy::write32(uint32_t off, uint32_t value) {
+  if (!is_open()) { _failed = true; return; }
+  std::vector<RegOp> ops{{off, value, 1}}; batch(ops);
+}
+void RegProxy::write8(uint32_t off, uint8_t value) {
+  if (!_linux_session || _failed) { _failed = true; return; }
+  try { _linux_session->write_register(off, value, 1); }
+  catch (const std::exception &e) {
+    std::cerr << "VFIO byte write failed: " << e.what() << '\n'; _failed = true;
+  }
+}
+void RegProxy::set_bits(uint32_t off, uint32_t bits) {
+  if (!is_open()) { _failed = true; return; }
+  std::vector<RegOp> ops{{off, bits, 2}}; batch(ops);
+}
+void RegProxy::clear_bits(uint32_t off, uint32_t bits) {
+  if (!is_open()) { _failed = true; return; }
+  std::vector<RegOp> ops{{off, bits, 3}}; batch(ops);
+}
+bool RegProxy::set_close_ops(const std::vector<RegOp> &ops) {
+  if (!_linux_session || _failed) return false;
+  // Never disarm the VFIO reset requirement when upstream stop clears this.
+  if (ops.empty()) return true;
+  if (!neko::vfio::ax210_stop_ops(ops)) return false;
+  // VFIO owns the stop-on-close lifecycle, not a userspace replay on crash.
+  try { _linux_session->arm_bus_master(); return true; }
+  catch (const std::exception &e) {
+    std::cerr << "VFIO DMA arming failed: " << e.what() << '\n'; _failed = true; return false;
+  }
+}
 
 DmaPool::~DmaPool() = default; // Session owns the mapping, never the pool.
 bool DmaPool::attach(RegProxy &proxy, std::string &error) {

@@ -46,7 +46,7 @@ if(BUILD_TESTING)
 endif()
 
 # P2a: opt-in compile/link of the actual upstream Intel core and selftests.
-# The Linux VFIO backend remains read-only; no hardware startup is enabled.
+# Default probes are read-only. P2b boot requires an explicit CLI flag.
 option(NEKO_BUILD_IWX_CORE "Build experimental Linux Intel radio core" OFF)
 if(NEKO_BUILD_IWX_CORE)
   if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
@@ -80,4 +80,11 @@ if(BUILD_TESTING)
   target_include_directories(neko_iwx_compat_test PRIVATE ../iwxradio/src)
   target_compile_options(neko_iwx_compat_test PRIVATE -Wall -Wextra -Werror)
   add_test(NAME linux_iwx_compat_types COMMAND neko_iwx_compat_test)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(neko_vfio_boot_policy_test tests/vfio_boot_policy_test.cpp)
+  target_include_directories(neko_vfio_boot_policy_test PRIVATE .)
+  target_compile_options(neko_vfio_boot_policy_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME linux_vfio_boot_policy COMMAND neko_vfio_boot_policy_test)
 endif()

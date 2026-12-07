@@ -3,9 +3,15 @@
 # Local console only. Explicit, temporary per-device binding; no persistent config.
 set -Eeuo pipefail
 export LC_ALL=C
-if [[ $# != 3 || $1 != --accept-wifi-disconnect || $EUID != 0 ]]; then
-  echo 'Usage (local console, as root): vfio-smoke.sh --accept-wifi-disconnect <AX210 BDF> <built neko_vfio_probe>' >&2
+if [[ $# != 3 || ( $1 != --accept-wifi-disconnect && $1 != --accept-firmware-boot ) || $EUID != 0 ]]; then
+  echo 'Usage (local console, as root): vfio-smoke.sh {--accept-wifi-disconnect|--accept-firmware-boot} <AX210 BDF> <probe executable>' >&2
   exit 2
+fi
+active=0
+if [[ $1 == --accept-firmware-boot ]]; then
+  active=1
+  command -v timeout >/dev/null || { echo 'timeout required' >&2; exit 1; }
+  echo 'Firmware boot test: Wi-Fi disconnect and device DMA will occur.'
 fi
 bdf=$2
 [[ $bdf =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$ ]] || { echo 'Invalid BDF' >&2; exit 2; }
@@ -29,6 +35,15 @@ cleanup() {
   trap - EXIT INT TERM HUP
   set +e
   cur=$(driver)
+  # In active mode, including a timed-out or killed child, require an
+  # additional sysfs FLR before handing the device back to iwlwifi.
+  if [[ $active == 1 && $cur == vfio-pci ]]; then
+    if ! printf '1\n' > "$d/reset"; then
+      echo 'FINAL FLR FAILED: leaving AX210 bound to VFIO; reboot locally' >&2
+      exit 1
+    fi
+    echo 'Recovery FLR PASS'
+  fi
   if [[ $cur == vfio-pci ]]; then printf '%s\n' "$bdf" > /sys/bus/pci/drivers/vfio-pci/unbind || failed=1; fi
   printf '\n' > "$d/driver_override" || failed=1
   cur=$(driver)
@@ -49,4 +64,8 @@ printf '%s\n' flr > "$d/reset_method"
 printf '%s\n' vfio-pci > "$d/driver_override"
 printf '%s\n' "$bdf" > /sys/bus/pci/drivers/iwlwifi/unbind
 if [[ $(driver) != vfio-pci ]]; then printf '%s\n' "$bdf" > /sys/bus/pci/drivers/vfio-pci/bind; fi
-"$probe" --probe "$bdf"
+if [[ $active == 1 ]]; then
+  timeout --signal=TERM --kill-after=5s 45s "$probe" --boot "$bdf"
+else
+  "$probe" --probe "$bdf"
+fi
