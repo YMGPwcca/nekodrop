@@ -38,6 +38,9 @@
 /* Host-side Block Ack receive reordering (rx_reorder.h; RxFrame comes from
  * radio_backend.h above). */
 #include "rx_reorder.h"
+#ifdef __linux__
+#include "linux_probe.h"
+#endif
 
 class IwxDevice {
 public:
@@ -57,9 +60,9 @@ public:
   /* Opens the card, boots its firmware and runs the init sequence. */
   bool open(const Options &options, std::string &error);
 #ifdef __linux__
-  // Read-only identification/rings by default; explicit boot stops at ALIVE/PNVM.
+  // Read-only by default. Boot and Init are separate explicit hardware probes.
   bool prepare_linux(const std::string &bdf, const std::string &firmware_dir,
-                     std::string &error, bool boot = false);
+                     std::string &error, LinuxProbeMode mode = LinuxProbeMode::Prepare);
 #endif
   /* Adds the PHY/MAC/binding/station/queue for monitoring on `channel`
    * (1-14 or a 5 GHz number) at `width_mhz` (20, 40 or 80). `address` is the
@@ -273,6 +276,9 @@ private:
   };
   struct CmdSlot {
     bool pending = false, want_resp = false, narrow = false;
+#ifdef __linux__
+    bool failed = false;
+#endif
     std::vector<uint8_t> resp;
   };
 

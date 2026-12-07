@@ -157,5 +157,31 @@ if recovery fails or the machine hangs. SIGKILL, kernel faults and power loss
 are not covered by a userspace guarantee: crash cleanup relies on VFIO and
 the IOMMU. No persistent driver configuration is installed.
 
-Hardware boot, device DMA and rollback after an active boot have not yet
-been verified. Do not treat an offline policy test as a hardware safety proof.
+Hardware result for commit 25c6aff: on CachyOS, AX210 8086:2725 subsystem
+8086:0024, the operator observed all eight offline tests passing, successful
+ALIVE via RX DMA, 13804 bytes of SKU-specific PNVM and PNVM_INIT_COMPLETE,
+followed by final VFIO FLR, recovery FLR and iwlwifi rebind. This is one
+successful hardware run, not a general hardware safety proof.
+
+## P2c: firmware INIT and NVM (explicit opt-in)
+
+Run the existing build with NEKO_BUILD_IWX_CORE=ON, all nine offline tests
+and the firmware parser check before proceeding. Use the same pinned
+firmware and local-console safety precautions as P2b. The new mode keeps
+all VFIO/FLR and IOMMU requirements unchanged:
+
+    sudo bash linux/vfio-smoke.sh --accept-firmware-init 0000:c0:00.0 ./build-linux-p0/neko_iwx_prepare
+
+After successful ALIVE and PNVM, the original run_init_sequence() sends
+INIT_EXTENDED_CFG and NVM_ACCESS_COMPLETE, waits for INIT_COMPLETE, reads
+NVM_GET_INFO, and performs the upstream antenna, Bluetooth coexistence, SoC,
+DQA, power and current regulatory-domain commands. It does not start a
+monitor, station, active scan, or send user frames. Linux rejects firmware
+command failures even when no response payload is requested. The probe
+requires valid antenna masks, a nonzero unicast MAC, a drained command ring,
+and a one-second idle health check before normal stop and mandatory FLR.
+The upstream NVM log includes the card's MAC; redact it when sharing logs
+if desired. The entire mapped arena stays pinned until VFIO close.
+
+P2c has not yet been validated on physical hardware. This does not establish
+AirDrop, actual 802.11 frame exchange, or concurrent internet connectivity.

@@ -3,15 +3,20 @@
 # Local console only. Explicit, temporary per-device binding; no persistent config.
 set -Eeuo pipefail
 export LC_ALL=C
-if [[ $# != 3 || ( $1 != --accept-wifi-disconnect && $1 != --accept-firmware-boot ) || $EUID != 0 ]]; then
-  echo 'Usage (local console, as root): vfio-smoke.sh {--accept-wifi-disconnect|--accept-firmware-boot} <AX210 BDF> <probe executable>' >&2
+if [[ $# != 3 || $EUID != 0 ]]; then
+  echo 'Usage (local console, as root): vfio-smoke.sh {--accept-wifi-disconnect|--accept-firmware-boot|--accept-firmware-init} <AX210 BDF> <probe executable>' >&2
   exit 2
 fi
 active=0
-if [[ $1 == --accept-firmware-boot ]]; then
-  active=1
+case "$1" in
+  --accept-wifi-disconnect) mode=--probe ;;
+  --accept-firmware-boot) active=1; mode=--boot ;;
+  --accept-firmware-init) active=1; mode=--init ;;
+  *) echo 'Unknown probe mode' >&2; exit 2 ;;
+esac
+if [[ $active == 1 ]]; then
   command -v timeout >/dev/null || { echo 'timeout required' >&2; exit 1; }
-  echo 'Firmware boot test: Wi-Fi disconnect and device DMA will occur.'
+  echo "Firmware test ($mode): Wi-Fi disconnect and device DMA will occur."
 fi
 bdf=$2
 [[ $bdf =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$ ]] || { echo 'Invalid BDF' >&2; exit 2; }
@@ -65,7 +70,7 @@ printf '%s\n' vfio-pci > "$d/driver_override"
 printf '%s\n' "$bdf" > /sys/bus/pci/drivers/iwlwifi/unbind
 if [[ $(driver) != vfio-pci ]]; then printf '%s\n' "$bdf" > /sys/bus/pci/drivers/vfio-pci/bind; fi
 if [[ $active == 1 ]]; then
-  timeout --signal=TERM --kill-after=5s 45s "$probe" --boot "$bdf"
+  timeout --signal=TERM --kill-after=5s 45s "$probe" "$mode" "$bdf"
 else
-  "$probe" --probe "$bdf"
+  "$probe" "$mode" "$bdf"
 fi

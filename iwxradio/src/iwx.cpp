@@ -912,7 +912,12 @@ bool IwxDevice::load_firmware(std::string &error) {
     }
   }
   _dma.trim();
+#ifdef __linux__
+  _log("DMA: " + std::to_string(_dma.pages_used()) + " pages in use; " +
+       std::to_string(_dma.pages_locked()) + " pages remain mapped until VFIO close");
+#else
   _log("DMA: " + std::to_string(_dma.pages_used()) + " pages in use, the rest returned");
+#endif
   _log("firmware " + _fw.version + ": " + std::to_string(lmac) + " LMAC, " +
        std::to_string(umac) + " UMAC, " + std::to_string(paging) + " paging sections");
 
@@ -1273,6 +1278,9 @@ bool IwxDevice::run_init_sequence(std::string &error) {
     error = "no INIT_COMPLETE from the firmware";
     return false;
   }
+#ifdef __linux__
+  _log("P2c INIT_COMPLETE received");
+#endif
   if (int err = nvm_get()) {
     error = "reading the NVM failed (" + std::to_string(err) + ")";
     return false;
@@ -1353,9 +1361,14 @@ bool IwxDevice::run_init_sequence(std::string &error) {
 
 #ifdef __linux__
 // P2a: exercise the real upstream identification, firmware parser and RX/TX
-// ring allocator. Explicit boot mode additionally starts firmware up to ALIVE/PNVM.
+// ring allocator. Explicit Boot and Init modes progress through ALIVE and NVM.
 bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmware_dir,
-                              std::string &error, bool boot) {
+                              std::string &error, LinuxProbeMode mode) {
+  if (mode != LinuxProbeMode::Prepare && mode != LinuxProbeMode::Boot &&
+      mode != LinuxProbeMode::Init) {
+    error = "invalid Linux probe mode";
+    return false;
+  }
   if (_proxy.is_open() || !_rx_bufs.empty() || !_fw.raw.empty()) {
     error = "use a fresh IwxDevice for the Linux preparation probe";
     return false;
@@ -1410,8 +1423,10 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
     return true;
   };
   bool ok = prepare();
-  if (ok && boot) {
-    _log("P2b: firmware ALIVE/PNVM probe; no station, monitor or frame TX");
+  if (ok && mode != LinuxProbeMode::Prepare) {
+    _log(mode == LinuxProbeMode::Init ?
+         "P2c: firmware ALIVE/PNVM/INIT/NVM probe; no station, monitor or frame TX" :
+         "P2b: firmware ALIVE/PNVM probe; no station, monitor or frame TX");
     if (!_proxy.begin_linux_boot(error)) {
       ok = false;
     } else {
@@ -1429,7 +1444,41 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
         _log("P2b ALIVE confirmed by RX DMA");
         _log(_pnvm_done ? "P2b PNVM_INIT_COMPLETE confirmed" :
                          "P2b PNVM skipped by upstream (no SKU ID)");
-        // Deliberately do not call run_init_sequence() or start_monitor().
+        if (mode == LinuxProbeMode::Init) {
+          _open = true; // same point in the lifecycle as upstream open()
+          check_health();
+          if (!healthy() || !run_init_sequence(error)) {
+            if (error.empty()) error = "firmware INIT failed";
+            if (!_proxy.failed()) dump_error_tables();
+            ok = false;
+          } else {
+            // Poll for delayed faults while no monitor or station is running.
+            const uint64_t end = now_us() + 1000000;
+            while (now_us() < end && healthy()) {
+              check_health();
+              if (!healthy()) break;
+              poll();
+              delay_us(1000);
+            }
+            check_health();
+            const bool pending = std::any_of(_cmd_slots.begin(), _cmd_slots.end(),
+                [](const CmdSlot &s) { return s.pending; });
+            const char *reason = linux_init_error(
+                _init_complete, healthy(), _cmdq.cur, _cmdq.queued, pending,
+                valid_tx_ant(), valid_rx_ant(), _hw_addr);
+            if (reason) {
+              error = reason;
+              ok = false;
+            } else {
+              _log("P2c command ring drained: " + std::to_string(_cmdq.cur) +
+                   " submitted, zero pending");
+              _log("P2c NVM validated; regulatory domain " +
+                   (_current_mcc.empty() ? std::string("not reported") : _current_mcc));
+              _log("P2c firmware INIT/NVM and 1s idle health PASS");
+            }
+          }
+        }
+        // Neither boot mode creates a listener, station or scan.
       }
       if (!stop() || _proxy.failed()) {
         _log("upstream stop reported a failure; proceeding to mandatory VFIO FLR");
@@ -1605,6 +1654,9 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
     desc->num_tbs = htole16(1);
   }
   slot.pending = true;
+#ifdef __linux__
+  slot.failed = false;
+#endif
   slot.want_resp = want_resp;
   slot.resp.clear();
   ring.queued++;
@@ -1620,6 +1672,11 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
     slot.pending = false;
     return _fw_error ? EIO : ETIMEDOUT;
   }
+#ifdef __linux__
+  // Failed firmware replies must not look successful for commands that do
+  // not ask for a response payload.
+  if (slot.failed || _fw_error || _proxy.failed()) return EIO;
+#endif
   if (want_resp) {
     if (slot.resp.empty()) return EIO; /* failed, or the response was too long */
     if (resp) *resp = std::move(slot.resp);
@@ -3741,7 +3798,12 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   if (!(qid & 0x80) && qid == IWX_DQA_CMD_QUEUE && idx < int(_cmd_slots.size())) {
     CmdSlot &slot = _cmd_slots[idx];
     if (slot.pending) {
+#ifdef __linux__
+      slot.failed = (pkt->hdr.group_id & IWX_CMD_FAILED_MSK) != 0;
+      if (slot.failed) {
+#else
       if ((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && use_mld()) {
+#endif
         const uint32_t reply_id = IWX_WIDE_ID(pkt->hdr.group_id & ~IWX_CMD_FAILED_MSK, pkt->hdr.cmd);
         _log("firmware command " + hex(reply_id) + cmd_name(reply_id) +
              " failed, response group " + hex(pkt->hdr.group_id));

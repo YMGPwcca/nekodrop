@@ -34,7 +34,9 @@ int main(int argc, char **argv) {
     // This calls the original open() against the fail-closed Linux adapter.
     if (d.open(opt,error) || d.healthy() || !d.stop()) return 1;
     if (d.prepare_linux("invalid",default_dir,error) ||
-        d.prepare_linux("invalid",default_dir,error,true)) return 1;
+        d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::Boot) ||
+        d.prepare_linux("invalid",default_dir,error,LinuxProbeMode::Init) ||
+        d.prepare_linux("invalid",default_dir,error,static_cast<LinuxProbeMode>(99))) return 1;
     if (check_firmware("/dev/null",error)) return 1;
     std::cout << "IwxDevice core link and fail-closed checks PASS\n";
     return 0;
@@ -44,20 +46,23 @@ int main(int argc, char **argv) {
       std::cout << "Upstream firmware parser PASS (no hardware access)\n";
       return 0;
     }
-  } else if (argc == 3 && (std::string_view(argv[1]) == "--probe" ||
-                           std::string_view(argv[1]) == "--boot")) {
-    const bool boot = std::string_view(argv[1]) == "--boot";
+  } else if (argc == 3 && linux_probe_mode(argv[1])) {
+    const auto mode = *linux_probe_mode(argv[1]);
     // Verify the files before opening the explicitly bound card.
     if (check_firmware(default_dir,error)) {
       IwxDevice d(log);
-      if (d.prepare_linux(argv[2],default_dir,error,boot)) {
-        std::cout << (boot ? "Intel firmware ALIVE probe PASS (no monitor/STA/TX started)\n" :
-                             "Intel upstream ring preparation PASS (no BME, firmware boot or TX)\n");
+      if (d.prepare_linux(argv[2],default_dir,error,mode)) {
+        if (mode == LinuxProbeMode::Init)
+          std::cout << "Intel firmware INIT/NVM probe PASS (no monitor/STA/TX started)\n";
+        else if (mode == LinuxProbeMode::Boot)
+          std::cout << "Intel firmware ALIVE probe PASS (no monitor/STA/TX started)\n";
+        else
+          std::cout << "Intel upstream ring preparation PASS (no BME, firmware boot or TX)\n";
         return 0;
       }
     }
   } else {
-    std::cerr << "usage: neko_iwx_prepare --self-test | --firmware-check [dir] | --probe BDF | --boot BDF\n";
+    std::cerr << "usage: neko_iwx_prepare --self-test | --firmware-check [dir] | --probe BDF | --boot BDF | --init BDF\n";
     return 2;
   }
   std::cerr << "FAIL: " << error << '\n'; return 1;
