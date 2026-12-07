@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import plistlib
 import secrets
+import signal
 import socket
 import ssl
 import struct
@@ -331,8 +332,15 @@ def main():
         return selftest(engine)
     if not a.source or not a.source.is_link_local or a.source.scope_id or __import__('os').geteuid() == 0:
         p.error('run unprivileged with the unscoped awdl0 link-local address')
+    def terminate(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     try:
         return run(a.source, engine, a.duration)
+    except KeyboardInterrupt:
+        return 130
     except (OSError, RuntimeError) as e:
         print(f'P3c3 discovery probe failed: {type(e).__name__}', flush=True)
         return 1

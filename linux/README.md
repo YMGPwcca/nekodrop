@@ -1144,3 +1144,48 @@ Locally verified shell syntax and the TAP patch regression only.
 The container has no Rust toolchain, cannot clone GitHub via git,
 and has no target NIC, so the Rust compilation, upstream test and
 hardware behavior must be confirmed on the operator's machine.
+
+### P4b result and P4c: kernel-native application discovery
+
+On 5d74511 the AX210 passed the actual 45-second kernel-native
+trial: STA 5745 MHz, GO 2437 MHz, 42 successful continuity samples,
+two valid AWDL peers at peak, and successful cleanup and post-check.
+The peers were not correlated with the operator's own phone. This
+does not establish AirDrop application discovery or file transfer.
+
+The next opt-in trial keeps the successful radio setup, adds a
+private named network namespace and creates the native TAP and its
+rtnetlink socket inside it. The monitor packet socket remains in the
+host namespace. The isolated TAP is awdl0 (only loopback and the
+nonpersistent TAP, no default route, no forwarding/RA/autoconfiguration).
+The existing pinned winawdl DNS-SD and HTTPS discovery helper runs
+as the original non-root sudo user, without supplemental groups or
+new privileges. No file acceptance, no driver handoff, no exclusive
+fallback, no changes to the managed STA. The default P4b command
+remains a 45-second link-only trial.
+
+Prepare the pinned engine and private Owly build as your normal user:
+
+    bash linux/prepare-airdrop.sh
+    bash linux/prepare-kernel-owly.sh
+
+From a local console, enable Quick Share with Apple devices on the
+operator's phone and run:
+
+    sudo ./build-linux-p0/owly-kernel-target/release/examples/neko_kernel_coex 0000:c0:00.0 --discover "$PWD" --ble-beacon
+
+The optional BLE helper uses the existing powered hci0 and anonymous
+wake advertisement; omit --ble-beacon to compare without it. Its
+preflight must pass before radio changes. A known own AWDL transmitter
+MAC can still be supplied as the positional argument before --discover.
+The application advertises for 50 seconds during a 70-second bounded
+radio trial. Both application status and sampled Wi-Fi continuity are
+reported separately. A remote /Discover served, successful link
+checks, cleanup and post-check are required for P4c success. This is
+not /Ask or /Upload and does not prove which peer made the request.
+If the application does not receive /Discover, retain the successful
+kernel link path and inspect mDNS and HTTPS counters. Do not retry
+with VFIO. On hard kill a named nekodrop-kernel-PID-nonce namespace
+may remain; inspect it manually instead of deleting unrelated namespaces.
+Rust compile and hardware behavior of this namespace extension still
+require target validation.
