@@ -16,14 +16,14 @@ use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use owly_awdl::{Channel, Config, MacAddr, Presence, RadioConstraints};
 use owly_radio::native::Native;
-use owly_radio::nl80211::{IfType, Kind};
+use owly_radio::nl80211::{IfType, Kind, Wiphy};
 use owly_radio::sys::{Ops, System};
 use tokio::sync::watch;
 
 const GO: &str = "nekogo0";
 const MON: &str = "nekomon0";
 const TAP: &str = "nekoawdl0";
-const FREQ: u32 = 2437;
+const DEFAULT_AWDL_CHANNEL: Channel = Channel(6);
 const DURATION: Duration = Duration::from_secs(45);
 const DISCOVERY_DURATION: Duration = Duration::from_secs(70);
 const NS_TAP: &str = "awdl0";
@@ -67,6 +67,43 @@ fn associated_bssid(sta: &str) -> io::Result<MacAddr> {
     mac.parse().map_err(|_| err("invalid association address"))
 }
 
+// Only AWDL social channels are accepted. The associated STA is never
+// retuned, disconnected, or reconfigured to accommodate this choice.
+fn parse_awdl_channel(value: &str) -> io::Result<Channel> {
+    match value {
+        "6" => Ok(Channel(6)),
+        "44" => Ok(Channel(44)),
+        "149" => Ok(Channel(149)),
+        _ => Err(err("--awdl-channel must be 6, 44 or 149")),
+    }
+}
+
+fn channel_freq(channel: Channel) -> io::Result<u32> {
+    if !Channel::SOCIAL.contains(&channel) {
+        return Err(err("not an AWDL social channel"));
+    }
+    channel.freq_mhz().ok_or_else(|| err("AWDL channel frequency unavailable"))
+}
+
+fn channel_block(w: &Wiphy, sta_freq: u32, channel: Channel) -> io::Result<Option<&'static str>> {
+    let freq = channel_freq(channel)?;
+    let Some(c) = w.channel(freq) else { return Ok(Some("not advertised by PHY")); };
+    if c.disabled { return Ok(Some("disabled")); }
+    if c.no_ir { return Ok(Some("No IR: initiating radiation forbidden")); }
+    if c.radar { return Ok(Some("radar/DFS: not supported by this trial")); }
+    if !c.may_transmit() { return Ok(Some("transmission not permitted")); }
+    let mut modes = vec![IfType::Station, IfType::P2pGo, IfType::Monitor];
+    // Preserve the upstream check for a P2P device owned by NM/supplicant.
+    if w.supports(IfType::Other(10)) { modes.push(IfType::Other(10)); }
+    // Equal primary frequencies need only one channel for the combination
+    // check; actual chandef/firmware compatibility is still checked by START_AP.
+    let channels = if sta_freq == freq { 1 } else { 2 };
+    if !w.allows_on(&modes, channels) {
+        return Ok(Some("STA + GO + monitor interface/channel combination not advertised"));
+    }
+    Ok(None)
+}
+
 struct Sta { name: String, phy: String, index: u32, freq: u32, profile: String, bssid: MacAddr }
 impl Sta {
     fn new(name: String) -> io::Result<Self> {
@@ -75,17 +112,35 @@ impl Sta {
         let freq = System.link_freq(&name).ok_or_else(|| err("missing STA frequency"))?;
         let profile = System.nm_connection(&name).ok_or_else(|| err("missing active NM connection"))?;
         let bssid = associated_bssid(&name)?;
-        let w = System.wiphy(&phy).ok_or_else(|| err("nl80211 PHY query failed"))?;
-        let mut modes = vec![IfType::Station, IfType::P2pGo, IfType::Monitor];
-        // Reserve the advertised P2P-device slot too, as NM/wpa_supplicant may own one.
-        if w.supports(IfType::Other(10)) { modes.push(IfType::Other(10)); }
-        if !w.allows_on(&modes, 2) || !w.channel(FREQ).is_some_and(|c| c.may_transmit()) {
-            return Err(err("kernel does not allow the requested concurrent combination/channel"));
-        }
         let s = Self { name, phy, index, freq, profile, bssid };
         s.check()?;
         Ok(s)
     }
+    fn report_awdl_channels(&self) -> io::Result<()> {
+        self.check()?;
+        let w = System.wiphy(&self.phy).ok_or_else(|| err("nl80211 PHY query failed"))?;
+        println!("P4 channel preflight: STA {} MHz unchanged; PHY {}", self.freq, self.phy);
+        for channel in Channel::SOCIAL {
+            let freq = channel_freq(channel)?;
+            let primary = if self.freq == freq { "same primary" } else { "different primary" };
+            match channel_block(&w, self.freq, channel)? {
+                Some(reason) => println!("  AWDL CH {} ({} MHz): BLOCKED ({reason}); {primary}", channel.0, freq),
+                None => println!("  AWDL CH {} ({} MHz): ELIGIBLE (preflight only); {primary}", channel.0, freq),
+            }
+        }
+        self.check()
+    }
+
+    fn validate_awdl_channel(&self, channel: Channel) -> io::Result<()> {
+        self.check()?;
+        let w = System.wiphy(&self.phy).ok_or_else(|| err("nl80211 PHY query failed"))?;
+        if let Some(reason) = channel_block(&w, self.freq, channel)? {
+            return Err(err(format!("AWDL CH {} ({} MHz) blocked: {reason}; STA left unchanged; no fallback",
+                channel.0, channel_freq(channel)?)));
+        }
+        Ok(())
+    }
+
     fn check(&self) -> io::Result<()> {
         if System.driver(&self.name).as_deref() != Some("iwlwifi") ||
             System.index(&self.name) != Some(self.index) || System.phy(&self.name).as_deref() != Some(self.phy.as_str()) ||
@@ -377,7 +432,9 @@ fn check_radio_nm(trial: &Trial, sta: &Sta, name: &str) -> io::Result<()> {
     }
 }
 
-fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, strict_rx_channel: bool, signals: &SignalFd, trial: &mut Trial) -> Result<Option<ExitStatus>, Box<dyn std::error::Error>> {
+fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, awdl_channel: Channel, strict_rx_channel: bool, signals: &SignalFd, trial: &mut Trial) -> Result<Option<ExitStatus>, Box<dyn std::error::Error>> {
+    let freq = channel_freq(awdl_channel)?;
+    sta.validate_awdl_channel(awdl_channel)?;
     if [GO, MON, TAP, "awdl0", "owlygo0", "owlymon0"].iter().any(|n| System.exists(n)) {
         return Err(err("existing AWDL/test interfaces; refusing to take them over").into());
     }
@@ -395,11 +452,17 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, strict
     check_radio_nm(trial, sta, GO)?;
     sta.check()?;
     if signals.read_signal()?.is_some() { return Err(err("interrupted").into()); }
-    System.start_go(GO, FREQ, mac)?;
+    // Regulatory information may change after the initial query. Recheck
+    // immediately before START_AP; never request a different regdomain.
+    sta.validate_awdl_channel(awdl_channel)?;
+    System.start_go(GO, freq, mac).map_err(|e| err(format!(
+        "AWDL GO CH {} ({} MHz) start failed: {e}; no channel/STA fallback", awdl_channel.0, freq)))?;
     check_radio_nm(trial, sta, GO)?;
-    if System.link_freq(GO) != Some(FREQ) { return Err(err("GO did not confirm channel 6").into()); }
+    if System.link_freq(GO) != Some(freq) {
+        return Err(err(format!("GO did not confirm requested channel {}", awdl_channel.0)).into());
+    }
     sta.check()?;
-    println!("P4 kernel GO PASS: STA {} MHz + GO {} MHz", sta.freq, FREQ);
+    println!("P4 kernel GO PASS: STA {} MHz + GO {} MHz (AWDL CH {})", sta.freq, freq, awdl_channel.0);
     trial.add(&sta.phy, MON, Kind::Monitor { active: false })?;
     release_radio(trial, sta, MON)?;
     sta.check()?;
@@ -411,13 +474,13 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, strict
     if signals.read_signal()?.is_some() { return Err(err("interrupted").into()); }
     // Same fixed-channel native AWDL path as Owly concurrent mode. No peer echo,
     // app listener, file acceptance, forced frequency, or regulatory override.
-    let mut cfg = Config::new(mac, "NekoDrop-Linux", RadioConstraints { channel: Channel(6), presence: Presence::Fixed });
+    let mut cfg = Config::new(mac, "NekoDrop-Linux", RadioConstraints { channel: awdl_channel, presence: Presence::Fixed });
     cfg.rssi_threshold = Some(-85);
     cfg.neighbour_echo = false;
     let (tx, rx) = watch::channel(Vec::new());
     let source = mac.link_local();
     let namespace = if discovery.is_some() { Some(trial.create_namespace()?) } else { None };
-    println!("P4c RX policy: strict-channel={strict_rx_channel}; GO channel 6; own-target-observer={}", target.is_some());
+    println!("P4c RX policy: strict-channel={strict_rx_channel}; GO channel {}; own-target-observer={}", awdl_channel.0, target.is_some());
     let node = Native::start_in_netns(MON, if namespace.is_some() { NS_TAP } else { TAP }, cfg, tx, namespace.as_ref(), strict_rx_channel, target)?;
     let failed = node.failed();
     let index = node.index;
@@ -445,7 +508,7 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, strict
     while start.elapsed() < duration {
         if signals.read_signal()?.is_some() { return Err(err("interrupted").into()); }
         if failed.borrow().is_some() || failed.has_changed().is_err() || !System.exists(MON) ||
-            System.link_freq(GO) != Some(FREQ) {
+            System.link_freq(GO) != Some(freq) {
             return Err(err("native AWDL link failed").into());
         }
         trial.check_tap(index, source)?;
@@ -494,18 +557,25 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, strict
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 || !nix::unistd::Uid::effective().is_root() {
-        return Err(err("usage (sudo): neko_kernel_coex PCI_BDF [OWN_AWDL_MAC] [--discover REPO_ROOT] [--ble-beacon] [--strict-rx-channel]").into());
+        return Err(err("usage (sudo): neko_kernel_coex PCI_BDF [OWN_AWDL_MAC] [--discover REPO_ROOT] [--ble-beacon] [--strict-rx-channel] [--awdl-channel 6|44|149] OR PCI_BDF --list-awdl-channels").into());
     }
     let mut target = None;
     let mut root = None;
     let mut ble = false;
     let mut strict_rx_channel = false;
+    let mut awdl_channel = None;
+    let mut list_channels = false;
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--discover" if root.is_none() => root = Some(rest.next().ok_or_else(|| err("--discover requires repository root"))?),
             "--ble-beacon" if !ble => ble = true,
             "--strict-rx-channel" if !strict_rx_channel => strict_rx_channel = true,
+            "--awdl-channel" if awdl_channel.is_none() => {
+                awdl_channel = Some(parse_awdl_channel(rest.next()
+                    .ok_or_else(|| err("--awdl-channel requires 6, 44 or 149"))?)?);
+            }
+            "--list-awdl-channels" if !list_channels => list_channels = true,
             s if !s.starts_with('-') && target.is_none() => {
                 let m: MacAddr = s.parse().map_err(|_| err("invalid target MAC"))?;
                 if m.0 == [0; 6] || m.0[0] & 1 != 0 { return Err(err("target must be nonzero unicast").into()); }
@@ -514,6 +584,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(err("unexpected or duplicate option").into()),
         }
     }
+    if list_channels && (target.is_some() || root.is_some() || ble || strict_rx_channel || awdl_channel.is_some()) {
+        return Err(err("--list-awdl-channels must be used alone after PCI_BDF").into());
+    }
+    let awdl_channel = awdl_channel.unwrap_or(DEFAULT_AWDL_CHANNEL);
     if (ble || strict_rx_channel) && root.is_none() {
         return Err(err("--ble-beacon and --strict-rx-channel require --discover").into());
     }
@@ -527,9 +601,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     mask.thread_block()?;
     let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
     let sta = Sta::new(selected_station(&args[1])?)?;
-    println!("P4 kernel preflight PASS: {}, {}, STA {} MHz; no VFIO or driver handoff", sta.name, sta.phy, sta.freq);
+    if list_channels {
+        sta.report_awdl_channels()?;
+        println!("P4 channel preflight complete: no radio interfaces created; no association changes requested");
+        return Ok(());
+    }
+    sta.report_awdl_channels()?;
+    sta.validate_awdl_channel(awdl_channel)?;
+    println!("P4 kernel preflight PASS: {}, {}, STA {} MHz; requested AWDL CH {}; no VFIO or driver handoff", sta.name, sta.phy, sta.freq, awdl_channel.0);
     let mut trial = Trial { owned: Vec::new(), node: None, namespace: None, discovery: None, beacon: None };
-    let result = run(&sta, target, discovery.as_ref(), strict_rx_channel, &signals, &mut trial);
+    let result = run(&sta, target, discovery.as_ref(), awdl_channel, strict_rx_channel, &signals, &mut trial);
     let cleanup = trial.cleanup();
     let after = sta.check();
     if let Err(e) = &cleanup { eprintln!("{e}"); }
@@ -564,4 +645,52 @@ fn nm_device_listing_distinguishes_absent_unmanaged_and_managed() {
     assert!(parse_nm_state("nekogo0:unmanaged\nnekogo0:connected\n", GO).is_err());
     assert!(parse_nm_state("nekogo0:\n", GO).is_err());
     assert!(parse_nm_state("unexpected output", GO).is_err());
+}
+
+#[test]
+fn awdl_channel_selection_is_limited_to_social_channels() {
+    for (arg, freq) in [("6", 2437), ("44", 5220), ("149", 5745)] {
+        assert_eq!(channel_freq(parse_awdl_channel(arg).unwrap()).unwrap(), freq);
+    }
+    assert_eq!(DEFAULT_AWDL_CHANNEL, Channel(6));
+    for bad in ["", "0", "36", "161", "2437", "149;echo", "6.0", "-6", " 6", "06", "auto"] {
+        assert!(parse_awdl_channel(bad).is_err(), "{bad}");
+    }
+    assert!(channel_freq(Channel(161)).is_err());
+}
+
+#[test]
+fn awdl_preflight_rejects_disallowed_channels_and_combinations() {
+    use owly_radio::nl80211::{Channel as PhyChannel, Combination};
+    let modes = vec![IfType::Station, IfType::P2pGo, IfType::Monitor, IfType::Other(10)];
+    let mut w = Wiphy {
+        iftypes: modes.clone(),
+        software: vec![IfType::Monitor],
+        combinations: vec![Combination {
+            limits: vec![(1, vec![IfType::Station]), (1, vec![IfType::P2pGo]),
+                         (1, vec![IfType::Other(10)])],
+            max: 3,
+            channels: 2,
+        }],
+        channels: vec![
+            PhyChannel { freq: 2437, disabled: false, no_ir: false, radar: false },
+            PhyChannel { freq: 5220, disabled: false, no_ir: true, radar: false },
+            PhyChannel { freq: 5745, disabled: false, no_ir: false, radar: false },
+        ],
+        ..Wiphy::default()
+    };
+    assert_eq!(channel_block(&w, 5805, Channel(6)).unwrap(), None);
+    assert_eq!(channel_block(&w, 5805, Channel(149)).unwrap(), None);
+    assert!(channel_block(&w, 5805, Channel(44)).unwrap().unwrap().contains("No IR"));
+    w.channels[2].radar = true;
+    assert!(channel_block(&w, 5805, Channel(149)).unwrap().unwrap().contains("radar"));
+    w.channels[2].radar = false;
+    w.channels[2].disabled = true;
+    assert_eq!(channel_block(&w, 5805, Channel(149)).unwrap(), Some("disabled"));
+    w.channels[2].disabled = false;
+    w.combinations[0].channels = 1;
+    assert!(channel_block(&w, 5805, Channel(149)).unwrap().unwrap().contains("combination"));
+    assert_eq!(channel_block(&w, 5745, Channel(149)).unwrap(), None);
+    w.channels.pop();
+    assert_eq!(channel_block(&w, 5805, Channel(149)).unwrap(), Some("not advertised by PHY"));
 }

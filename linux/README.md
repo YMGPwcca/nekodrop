@@ -1352,3 +1352,58 @@ the phone in Receive/Everyone to compare wake behavior, then Send
 to test /Discover. If the firmware destroys wonder0, mark capture
 as interrupted rather than zero RF reception. A real Apple device
 or independent monitor remains the decisive positive control.
+
+### P4c5: independently select the AWDL social channel, never retune STA
+
+At 2f77894 the BLE v3 fixture and BlueZ registration passed. After the
+operator moved from the office to home, the associated STA was on
+5805 MHz (channel 161) instead of 5745 MHz (149). The 70-second trial
+passed 64 sampled Wi-Fi continuity checks, submitted 1692 action and
+38 group frames with matching status reports, and received no AWDL
+actions or data. This is a changed RF environment, not a controlled
+channel A/B test. No conclusion about BLE or channel 161 follows.
+
+The operator requires the existing Wi-Fi association, band, router
+configuration and kernel iwlwifi driver to remain intact. Do not ask
+the operator to move the STA to 2.4 GHz or change the AP channel.
+
+The private trial now accepts an explicit `--awdl-channel 6|44|149`.
+Default remains 6 (the pinned upstream Intel recommendation).
+GO frequency, announced AWDL channel, strict RX frequency and the
+runtime GO check all use the selected channel. A new preflight-only
+mode reads the current STA and PHY to show which social channels are
+eligible under the advertised interface combinations and regulatory
+flags. It creates no radio interfaces. Eligibility does not guarantee
+START_AP or RF delivery; the kernel/firmware is the final authority.
+No IR, disabled, DFS/radar, missing frequencies and unsupported
+combinations are blocked. Regulatory and association checks are
+repeated before START_AP. No regdom override, no automatic fallback,
+no channel scan/retune on the STA, and no firmware changes.
+On a failed GO start or association check the trial stops and cleans
+up its own resources. Hardware bugs or natural roaming can still
+interrupt a link; sampled continuity is not an uptime guarantee.
+
+Rebuild once as a normal user, then list candidates:
+
+    bash linux/prepare-kernel-owly.sh
+    sudo ./build-linux-p0/owly-kernel-target/release/examples/neko_kernel_coex 0000:c0:00.0 --list-awdl-channels
+
+For a single explicit 5 GHz AWDL comparison, only if channel 149 is
+reported ELIGIBLE:
+
+    sudo ./build-linux-p0/owly-kernel-target/release/examples/neko_kernel_coex 0000:c0:00.0 --discover "$PWD" --ble-beacon --strict-rx-channel --awdl-channel 149
+
+Channel 44 is another opt-in candidate if eligible. Keep the phone
+in Apple-compatible Send mode for the discovery test. Do not assume
+matching 5 GHz band or overlapping wide STA channel means the same
+20 MHz primary/channel context. Upstream Intel interoperability on
+5 GHz remains unproven for this AX210; this is a bounded experiment,
+not a new default. If all alternatives are blocked, retain the
+original channel 6 and use an independent receiver/known-good
+Apple sender, not a regulatory or connection workaround.
+
+Two example tests cover the channel allow-list, mapping, flags and
+interface combination checks. The native RX gate already supports
+6, 44 and 149. Actual Rust compilation, GO startup and interoperability
+require local target validation. Application helper, BLE v3,
+namespace isolation and cleanup policy are otherwise unchanged.
