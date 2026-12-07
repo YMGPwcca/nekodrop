@@ -9,6 +9,7 @@
 #include "rssi_policy.h"
 #include "data_probe.h"
 #include "awdl_discovery_policy.h"
+#include "awdl_target_diag.h"
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
@@ -147,6 +148,10 @@ int main(int argc,char **argv) {
   if (!ch || (ch!=6 && !neko_long_discovery()) || hello(fd,ch)<0) {
     fprintf(stderr,"OWL radio HELLO missing or incompatible channel\n");return 1;
   }
+  struct neko_target_diag observed;
+  if(!neko_target_init(&observed,getenv("NEKO_OBSERVE_PEER_MAC"))) {
+    fprintf(stderr,"Invalid own-peer observation MAC\n");return 2;
+  }
   struct ether_addr self;
   struct data_probe dp;
   const int tap_mode=data_probe_init(&dp,&self);
@@ -188,12 +193,15 @@ int main(int argc,char **argv) {
       int r=neko_link_recv(fd,&p);
       if (r==0) break;
       if (r<0 || p.header.type!=RADIO_LINK_RX) {failed=1;break;}
+      const int match=neko_target_rx(&observed,p.payload,p.header.length);
       if (tap_mode && p.header.length>=11 &&
           (p.payload[10]==8 || p.payload[10]==0x88)) {
         if(data_rx(&dp,&s,p.payload,p.header.length)<0){failed=1;break;}
       } else {
         const uint64_t received=clock_time_us();
-        if (parse(&s,p.payload,p.header.length,&d)==RX_OK) {
+        const int accepted=parse(&s,p.payload,p.header.length,&d)==RX_OK;
+        neko_target_result(&observed,match,accepted);
+        if (accepted) {
           ++parsed;
           if(extended && p.header.length>=10) {
             neko_clock_record(&dp.clocks,p.payload+10,p.header.length-10,received);
@@ -224,10 +232,11 @@ int main(int argc,char **argv) {
       }
       awdl_peers_it_free(it);
     }
-    if(extended && now>=next_report) {
+    if((extended || observed.enabled) && now>=next_report) {
       printf("P3c3 RF progress t=%llus: last-10s-actions=%u peak-RSSI=%d valid-table-entries=%u data-TX=%u TAP-RX=%u\n",
              (unsigned long long)((now-start)/1000000),interval_actions,interval_rssi,
              current_valid_peers(&s),dp.tx,dp.rx);
+      neko_target_report(&observed,(unsigned)((now-start)/1000000));
       fflush(stdout);
       interval_actions=0;interval_rssi=-128;next_report=now+10000000;
     }
@@ -264,6 +273,7 @@ int main(int argc,char **argv) {
   printf("OWL RSSI filter: threshold=%d dBm grace=%d dB; action version expected=0x%02x\n",
          (int)s.rssi_threshold,(int)s.rssi_grace,(unsigned)AWDL_VERSION_COMPAT);
   rx_diag_print(&d,stdout);
+  neko_target_report(&observed,(unsigned)((clock_time_us()-start)/1000000));
   printf("P3c3 observed peer schedule samples=%u slots: ch6=%u ch44=%u ch149=%u other/off=%u\n",
          schedule_samples,slot6,slot44,slot149,slot_other);
   if (valid && parsed) puts("P3c1 OWL peer discovery PASS");

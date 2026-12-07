@@ -728,3 +728,48 @@ loopback TLS with local stand-ins for the pinned engine APIs.
 The actual pinned engine fixture, integrated OWL build and over-air
 changes still require target validation. No hardware test was run
 locally.
+
+### P3c3a: identify the operator's test peer before further RF changes
+
+At 00a87d4 the target passed all 11 OWL tests and the real pinned engine
+loopback. All 302 accepted actions yielded peer clocks, all 102 MIFs
+were aligned, and all 31 queued mDNS packets were submitted. Seven
+inbound mDNS packets reached TAP, with no peer-gate drops. All 649
+firmware completions and cleanup succeeded. Only six MLD packets
+expired. No matching AirDrop PTR, relevant DNS query or HTTPS Discover
+arrived. Peak RSSI in each 10-second interval remained -68 to -67 dBm.
+These observations do not establish the identity of the phone.
+
+Google calls its Android interoperability extension Mosey and its
+radio driver Wonder (see Google product documentation answer 17303423).
+Do not assume the Samsung interface has the same name as a Pixel's.
+Use a USB ADB connection to your own unlocked phone and compare the
+following read-only outputs before and while Quick Share's Apple-device
+receive/send screen is open:
+
+    adb shell 'ip -o link show; ip -o -6 addr show scope link'
+    adb shell 'pm list packages | grep -Ei "mosey|quickshare|sharelive|interop"'
+    adb shell 'ps -A | grep -Ei "mosey|wonder|quickshare|sharelive"'
+
+If an AWDL-related interface exposes its current transmitter MAC,
+pass that exact address to the new optional --observe-peer-mac
+argument. Use the phone's current session MAC, not a guessed
+infrastructure Wi-Fi or Bluetooth address. The observer counts only
+matches among the radio's existing forwarded frames, before OWL's
+RSSI/parser checks, and reports aggregate action/data/PSF/MIF,
+accepted/rejected and RSSI counts every ten seconds and at exit.
+No addresses or payloads are logged by the observer. It does not
+change RX filtering, TX destination, scheduler, regulatory policy
+or peer validity. A match is correlation, not cryptographic identity;
+no match is inconclusive if the radio uses another/randomized MAC,
+channel, or driver path. Do not try to identify unrelated devices.
+
+    bash linux/prepare-owl.sh
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --discover-probe --ble-beacon --bt-coex 1 --channel 6 --observe-peer-mac PHONE_AWDL_MAC
+
+The new standalone C fixture passed GCC Release and ASan/UBSan.
+Twelve OWL tests are expected. No Intel-core or AirDrop-engine
+changes. The full OWL build and actual phone correlation must be
+verified on the target. If the phone exposes no matching interface,
+a real Apple device in Everyone mode is the most useful independent
+reference rather than continuing to tune based on unidentified peers.

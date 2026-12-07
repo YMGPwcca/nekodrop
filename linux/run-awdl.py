@@ -35,7 +35,15 @@ def main():
                    help="actual operating country (ISO alpha-2), required for 5 GHz; must match firmware")
     p.add_argument("--bt-coex", type=int, choices=(1, 2, 3), default=3,
                    help="Intel Bluetooth coexistence: 1 network, 2 Bluetooth first, 3 Wi-Fi first")
+    p.add_argument("--observe-peer-mac",
+                   help="own test device AWDL transmitter MAC; count matching frames only")
     args = p.parse_args()
+    if args.observe_peer_mac is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", args.observe_peer_mac):
+            p.error("--observe-peer-mac requires a six-byte unicast MAC")
+        mac = bytes.fromhex(args.observe_peer_mac.replace(":", ""))
+        if not any(mac) or mac[0] & 1:
+            p.error("--observe-peer-mac requires a nonzero unicast MAC")
     if args.channel != 6 and not args.discover_probe:
         p.error('5 GHz channel selection requires --discover-probe')
     if args.channel != 6 and (not re.fullmatch(r"[A-Z]{2}", args.reg_country) or args.reg_country == "ZZ"):
@@ -117,6 +125,8 @@ def main():
         owl_env = {"PATH": os.defpath, "LANG": "C", "NEKO_RADIO_FD": str(b.fileno()),
                    "NEKO_AWDL_LONG_DISCOVERY": "1" if args.discover_probe else "0",
                    "NEKO_AWDL_CHANNEL": str(args.channel)}
+        if args.observe_peer_mac:
+            owl_env["NEKO_OBSERVE_PEER_MAC"] = args.observe_peer_mac
         fds = (b.fileno(),)
         if tap:
             fds += (tap.fd,)
