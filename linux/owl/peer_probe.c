@@ -191,7 +191,7 @@ int main(int argc,char **argv) {
       else next_psf=now+(uint64_t)s.psf_interval*1024;
     }
     if(tap_mode && (data_read(&dp,&s,now)<0 ||
-       data_send(&dp,&s,&ieee,fd,now,&last_send,valid)<0)){failed=1;break;}
+       data_send(&dp,&s,&ieee,fd,now,&last_send)<0)){failed=1;break;}
     struct pollfd w[2]={{fd,POLLIN,0},{dp.fd,POLLIN,0}};
     // A 5ms tick services scheduling and the TAP without busy-looping on a full queue.
     if (poll(w,1,5)<0 && errno!=EINTR) {failed=1;break;}
@@ -205,6 +205,13 @@ int main(int argc,char **argv) {
   if(tap_mode) {
     printf("P3c2 TAP IPv6: host TX=%u AWDL TX=%u TAP RX=%u invalid/drop=%u expired=%u unknown-peer=%u\n",
            dp.host_tx,dp.tx,dp.rx,dp.invalid,dp.expired,dp.rx_unknown);
+    printf("P3c2 peer gate: missing=%u unvalidated=%u peak-valid=%u final-valid=%u host-source-mismatch=%u\n",
+           dp.missing,dp.unvalidated,dp.peak_valid,current_valid_peers(&s),dp.wrong_source);
+    neko_ip_print("host TX kinds",dp.host_kind);
+    neko_ip_print("AWDL TX kinds",dp.tx_kind);
+    neko_ip_print("AWDL RX kinds",dp.rx_kind);
+    neko_ip_print("peer-gate drop kinds",dp.drop_kind);
+    neko_ip_print("TAP RX kinds",dp.tap_kind);
     if(dp.tx && dp.rx) puts("P3c2 bidirectional IPv6 data reached the TAP");
     else puts("P3c2 IPv6 data exchange not yet confirmed");
     close(dp.fd);

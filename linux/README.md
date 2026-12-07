@@ -397,3 +397,44 @@ and remove only the printed temporary namespace after the process exits.
 The shared frame-policy fixture passed local C/C++ GCC and ASan/UBSan,
 and EUI-64/Python syntax checks passed. The full build, Linux TAP creation,
 and RF IPv6 exchange have not yet been tested on target hardware.
+
+### P3c2 follow-up: explicit echo binding and packet metadata
+
+The operator passed 12/12 Intel and 5/5 OWL tests at 4f74f66. The first
+run forwarded five RF IPv6 RX frames but dropped all at the valid-peer
+gate. The second submitted seven IPv6 frames and injected two received
+IPv6 frames into TAP. Neither run produced an ICMPv6 Echo Reply; both
+restored iwlwifi and removed the namespace. iputils reported source ::
+in its banner, although the existing IPv6 gate only passes link-local
+sources, so that banner alone does not establish a wrong over-air source.
+
+The follow-up replaces iputils ping with a bounded ICMPv6 raw-socket
+helper in the existing isolated namespace. It explicitly binds the
+assigned link-local source and awdl0, disables multicast loopback, and
+requires a remote link-local Echo Reply matching a random session nonce,
+ID, outstanding sequence number, receiving interface and destination.
+It sends at most three echo requests. A non-echo or unrelated IPv6
+packet cannot count as a successful echo round-trip. The raw socket
+requires CAP_NET_RAW (already present when launched via sudo on the
+target); it does not add capabilities to the unprivileged OWL process.
+
+OWL now reports packet types at host TX, RF submission, RF RX, peer
+gate drop and TAP RX, separately counts missing versus not-yet-valid
+peers, and counts any host source that differs from the TAP EUI-64.
+The multicast scheduler requires currently valid peers rather than
+historical discovery events. OWL's existing peer TTL, RSSI, regulatory,
+radio and frame validation policies remain unchanged.
+
+Rebuild OWL only (seven tests expected):
+
+    bash linux/prepare-owl.sh
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --data-probe
+
+Optionally provide --peer-ip with the known link-local address of your
+own test device to avoid relying on multicast echo responses. Peer
+devices can ignore echo; that does not preclude DNS-SD or AirDrop.
+The C metadata fixture passed GCC Release and ASan/UBSan; Python nonce
+matching and syntax tests passed locally. The container lacks CAP_NET_RAW
+and CAP_NET_ADMIN, so the actual socket and TAP path must be verified on
+the target. No Intel-core rebuild is required. The probe is still fixed
+to channel 6, single-MSDU IPv6 and a 20-second session.

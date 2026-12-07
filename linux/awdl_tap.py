@@ -8,6 +8,8 @@ import os
 import secrets
 import struct
 import subprocess
+import sys
+from pathlib import Path
 
 
 def eui64_linklocal(mac):
@@ -61,12 +63,14 @@ class TapSession:
                         'net.ipv6.conf.awdl0.autoconf=0'], check=True)
         self.ip('link', 'set', 'dev', 'awdl0', 'up')
         self.ip('-6', 'addr', 'add', self.address + '/64', 'dev', 'awdl0', 'nodad')
+        self.ip('-6', 'addr', 'show', 'dev', 'awdl0', 'scope', 'link')
         print(f'P3c2 TAP ready: namespace={self.name} awdl0 {self.address}/64 (no default route)', flush=True)
 
     def ping(self, peer):
-        # Three link-local probes only, inside this isolated namespace.
-        return subprocess.Popen(['ip', 'netns', 'exec', self.name, 'ping', '-6', '-n',
-                                 '-I', 'awdl0', '-L', '-c', '3', '-i', '1', '-W', '3', peer])
+        # Explicit source binding, scope, random nonce and reply validation.
+        helper = Path(__file__).resolve().with_name('awdl_echo.py')
+        return subprocess.Popen(['ip', 'netns', 'exec', self.name, sys.executable,
+                                 '-I', str(helper), self.address, peer])
 
     def close(self):
         if self.fd >= 0:

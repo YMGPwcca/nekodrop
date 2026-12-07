@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "awdl_ipv6.h"
+#include "ipv6_probe_diag.h"
 #include "awdl_link_wire.h"
 #include "state.h"
 #include "tx.h"
@@ -20,6 +21,10 @@ struct data_probe {
   int fd;
   struct data_entry q[DATA_QUEUE];
   unsigned host_tx,tx,rx,invalid,expired,rx_unknown;
+  unsigned missing,unvalidated,wrong_source,peak_valid;
+  uint8_t local_ip[16];
+  unsigned host_kind[NEKO_IP_KINDS],tx_kind[NEKO_IP_KINDS],
+           rx_kind[NEKO_IP_KINDS],tap_kind[NEKO_IP_KINDS],drop_kind[NEKO_IP_KINDS];
 };
 static inline int hex_digit(char c) {
   return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;
@@ -44,6 +49,7 @@ static inline int data_probe_init(struct data_probe *d,struct ether_addr *self) 
     self->ether_addr_octet[i]=(uint8_t)((hi<<4)|lo);
   }
   if ((self->ether_addr_octet[0]&3)!=2) return -1;
+  neko_eui64(self->ether_addr_octet,d->local_ip);
   d->fd=(int)n; return 1;
 }
 static inline int data_rx(struct data_probe *d,struct awdl_state *s,const uint8_t *p,size_t n) {
@@ -52,15 +58,21 @@ static inline int data_rx(struct data_probe *d,struct awdl_state *s,const uint8_
       p[4]!=0x22 || p[5] || p[6] || p[7] || p[8]) return -1;
   const size_t len=neko_awdl_to_ether(p+10,n-10,s->self_address.ether_addr_octet,eth,sizeof(eth));
   if (!len) { ++d->invalid; return 0; }
+  neko_ip_count(d->rx_kind,eth,len);
   struct ether_addr src;memcpy(src.ether_addr_octet,eth+6,6);
   struct awdl_peer *peer=NULL;
-  if (awdl_peer_get(s->peers.peers,&src,&peer)!=PEERS_OK || !peer || !peer->is_valid) {
+  const int status=awdl_peer_get(s->peers.peers,&src,&peer);
+  if (status!=PEERS_OK || !peer || !peer->is_valid) {
+    if (status!=PEERS_OK || !peer) ++d->missing;
+    else ++d->unvalidated;
+    neko_ip_count(d->drop_kind,eth,len);
     ++d->rx_unknown; return 0;
   }
   ssize_t written;
   do { written=write(d->fd,eth,len); } while(written<0 && errno==EINTR);
   if (written<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {++d->invalid;return 0;}
   if (written!=(ssize_t)len) return -1;
+  neko_ip_count(d->tap_kind,eth,len);
   ++d->rx; return 0;
 }
 static inline int data_read(struct data_probe *d,struct awdl_state *s,uint64_t now) {
@@ -76,17 +88,30 @@ static inline int data_read(struct data_probe *d,struct awdl_state *s,uint64_t n
     if (!neko_ether_ipv6(frame,(size_t)n,s->self_address.ether_addr_octet,1)) {
       ++d->invalid; continue;
     }
+    if (memcmp(frame+22,d->local_ip,16)) {++d->wrong_source; continue;}
+    neko_ip_count(d->host_kind,frame,(size_t)n);
     memcpy(e->frame,frame,(size_t)n);e->len=(size_t)n;
     e->expires=now+4000000;++d->host_tx;
   }
   return 0;
 }
+static inline unsigned current_valid_peers(struct awdl_state *s) {
+  unsigned count=0;
+  struct awdl_peer *peer=NULL;
+  awdl_peers_it_t it=awdl_peers_it_new(s->peers.peers);
+  while(awdl_peers_it_next(it,&peer)==PEERS_OK) if(peer && peer->is_valid) ++count;
+  awdl_peers_it_free(it);
+  return count;
+}
 /* OWL scheduling is reused, but this initial probe has one fixed channel,
  * bounded queues, small MTU and no aggregate data RX. */
 static inline int data_send(struct data_probe *d,struct awdl_state *s,
                             struct ieee80211_state *ieee,int radio,uint64_t now,
-                            uint64_t *last,unsigned valid) {
-  if (!valid || !awdl_peers_length(s->peers.peers) || d->tx>=DATA_LIMIT || now-*last<20000) return 0;
+                            uint64_t *last) {
+  if (d->tx>=DATA_LIMIT || now-*last<20000) return 0;
+  const unsigned valid=current_valid_peers(s);
+  if (valid>d->peak_valid) d->peak_valid=valid;
+  if (!valid) return 0;
   for(unsigned i=0;i<DATA_QUEUE;++i) {
     struct data_entry *e=&d->q[i];if (!e->len) continue;
     if (now>=e->expires) {e->len=0;++d->expired;continue;}
@@ -106,6 +131,7 @@ static inline int data_send(struct data_probe *d,struct awdl_state *s,
     const int sent=neko_link_send(radio,RADIO_LINK_TX,frame,(size_t)n);
     if (sent<0) return -1;
     if (!sent) return 0; /* retain queued Ethernet frame on socket backpressure */
+    neko_ip_count(d->tx_kind,e->frame,e->len);
     e->len=0;++d->tx;*last=now;return 0;
   }
   return 0;

@@ -120,7 +120,7 @@ def main():
             except (OSError, subprocess.CalledProcessError) as e:
                 print(f"TAP cleanup failed: {e}", file=sys.stderr)
                 cleanup_ok = False
-            print(f"P3c2 process exits: OWL={owl_rc}, radio/rollback={radio_rc}, IPv6 ping={ping_rc}")
+            print(f"P3c2 process exits: OWL={owl_rc}, radio/rollback={radio_rc}, IPv6 echo={ping_rc}")
             if owl_rc == radio_rc == ping_rc == 0 and cleanup_ok:
                 print("P3c2 kernel IPv6 echo round-trip PASS")
             else:
