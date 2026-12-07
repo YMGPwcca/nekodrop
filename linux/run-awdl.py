@@ -13,7 +13,11 @@ import sys
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bdf", required=True)
+    p.add_argument("--rssi-threshold", type=int, default=-65, metavar="DBM",
+                   help="OWL probe RSSI threshold, -90 to -65 dBm (default -65)")
     args = p.parse_args()
+    if not -90 <= args.rssi_threshold <= -65:
+        p.error("--rssi-threshold must be between -90 and -65 dBm")
     if os.geteuid() != 0 or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", args.bdf):
         p.error("run via sudo with the exact AX210 PCI BDF")
     try:
@@ -38,7 +42,8 @@ def main():
             env=dict(os.environ, NEKO_RADIO_FD=str(a.fileno())))
         a.close()
         owl = subprocess.Popen(
-            [str(owl_bin)], cwd=root, pass_fds=(b.fileno(),),
+            [str(owl_bin), "--rssi-threshold", str(args.rssi_threshold)],
+            cwd=root, pass_fds=(b.fileno(),),
             start_new_session=True, user=uid, group=gid, extra_groups=[],
             env={"PATH": os.defpath, "LANG": "C", "NEKO_RADIO_FD": str(b.fileno())})
         b.close()

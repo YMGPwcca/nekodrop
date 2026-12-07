@@ -6,6 +6,7 @@
 #include "rx.h"
 #include "log.h"
 #include "rx_diagnostics.h"
+#include "rssi_policy.h"
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
@@ -64,20 +65,30 @@ static int selftest(void) {
     rx[2]=10;rx[4]=0x22;rx[9]=(uint8_t)-30;
     memcpy(rx+10,tx+9,(size_t)n-9);
     // Exercise the exact upstream return codes as well as valid discovery.
-    rx[9]=(uint8_t)-100;
-    ok=parse(&b,rx,(size_t)n+1,&d)==RX_IGNORE_RSSI && vb==0;
-    rx[9]=(uint8_t)-30;
+    rx[9]=(uint8_t)-79;
+    ok=b.filter_rssi && b.rssi_threshold==RSSI_THRESHOLD_DEFAULT &&
+       parse(&b,rx,(size_t)n+1,&d)==RX_IGNORE_RSSI && vb==0;
+    // Reproduce the real AX210 signal range at a lower, explicit threshold.
+    ok=ok && neko_rssi_parse("-85",&b.rssi_threshold);
+    rx[9]=(uint8_t)-86;
+    ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_IGNORE_RSSI && vb==0;
+    rx[9]=(uint8_t)-79;
     const uint8_t version=rx[39];
     rx[39]^=0x80;
     ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_IGNORE && vb==0;
     rx[39]=version;
-    ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_OK && vb==1 &&
-       d.result[RX_IGNORE_RSSI+3]==1 && d.result[RX_IGNORE+3]==1 &&
-       d.result[RX_OK+3]==1 && d.header_version_mismatch==1;
+    ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_OK && vb==1;
+    // OWL retains its existing grace for a previously discovered peer.
+    rx[9]=(uint8_t)-89;
+    ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_OK && vb==1;
+    rx[9]=(uint8_t)-91;
+    ok=ok && parse(&b,rx,(size_t)n+1,&d)==RX_IGNORE_RSSI && vb==1 &&
+       d.result[RX_IGNORE_RSSI+3]==3 && d.result[RX_IGNORE+3]==1 &&
+       d.result[RX_OK+3]==2 && d.header_version_mismatch==1;
   }
   awdl_peers_free(a.peers.peers);awdl_peers_free(b.peers.peers);
   if (!ok) { fprintf(stderr,"OWL generated MIF/parser selftest failed\n"); return 1; }
-  puts("Pinned OWL MIF generation, RSSI/version diagnostics and peer parser PASS");
+  puts("Pinned OWL MIF generation, configurable RSSI, version checks and peer parser PASS");
   return 0;
 }
 static int make_mac(struct ether_addr *mac) {
@@ -112,10 +123,15 @@ static int hello(int fd) {
 int main(int argc,char **argv) {
   log_set_level(LOG_ERR);
   if (argc==2 && !strcmp(argv[1],"--self-test")) return selftest();
+  signed char threshold=RSSI_THRESHOLD_DEFAULT;
+  if (argc!=1 && !(argc==3 && !strcmp(argv[1],"--rssi-threshold") &&
+                    neko_rssi_parse(argv[2],&threshold))) {
+    fprintf(stderr,"Usage: neko_owl_peer_probe [--rssi-threshold -90..-65]\n");return 2;
+  }
   const char *env=getenv("NEKO_RADIO_FD"); char *end=NULL;
   errno=0;
   const long num=env?strtol(env,&end,10):-1;
-  if (argc!=1 || !env || errno || !end || *end || num<3 || num>INT_MAX ||
+  if (!env || errno || !end || *end || num<3 || num>INT_MAX ||
       geteuid()==0 || !neko_link_valid_fd((int)num)) {
     fprintf(stderr,"Run the unprivileged OWL probe via linux/run-awdl.py\n");return 2;
   }
@@ -133,12 +149,13 @@ int main(int argc,char **argv) {
   struct awdl_state s;struct ieee80211_state ieee;
   unsigned valid=0,parsed=0,sent=0,rejected=0;
   init(&s,&ieee,&self,&valid);
+  s.rssi_threshold=threshold; // Do not disable the RSSI filter.
   struct rx_diagnostics d;rx_diag_init(&d);
   s.tlv_cb=observe_tlv;s.tlv_cb_data=&d;
   uint64_t start=clock_time_us(),next_psf=start,next_mif=start+55000,next_elect=start+1000000;
   uint64_t last_send=0;
   int failed=0;
-  printf("OWL connected (unprivileged, channel 6); 20s AWDL PSF/MIF exchange\n");fflush(stdout);
+  printf("OWL connected (unprivileged, channel 6); 20s AWDL PSF/MIF exchange; RSSI threshold=%d dBm\n",(int)threshold);fflush(stdout);
   while (clock_time_us()-start<20000000) {
     struct neko_link_packet p;
     for (unsigned i=0;i<64;++i) {

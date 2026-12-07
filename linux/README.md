@@ -318,3 +318,29 @@ tests, then repeat linux/run-awdl.py with the nearby device active. Report
 the OWL RX diagnostic lines and radio totals. The original aggregate
 rejected count is insufficient to distinguish weak RSSI, incompatible
 action version, malformed TLVs and other parser results.
+
+### Configurable discovery RSSI
+
+The subsequent run at 7c62014 passed both OWL tests and forwarded 95 AWDL
+actions (79 PSF and 16 MIF) at -79 to -69 dBm. All 95 had the expected
+0x10 action-header version, and all 95 returned IGNORE_RSSI. This isolates
+the first rejection gate; it does not establish that the remaining TLVs
+are compatible or identify the transmitting device.
+
+The normal -65 dBm threshold and -5 dB grace remain unchanged by default.
+To exercise the observed weak-signal frames in an explicitly requested
+diagnostic run, rebuild OWL and use:
+
+    bash linux/prepare-owl.sh
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85
+
+The CLI accepts -90 through -65 dBm; both launcher and unprivileged OWL
+process validate the argument. The lower threshold is session-only and
+does not disable RSSI, version, frame format, or regulatory checks. It
+can admit more distant peers; it is not a change to production discovery
+policy. The synthetic MIF regression test exercises rejection at the
+default threshold, acceptance at the requested threshold, invalid version
+rejection and the existing peer RSSI grace. Three OWL CTest tests are now
+expected. The standalone argument-policy fixture was checked locally
+with GCC and ASan/UBSan; full OWL build and over-air discovery still
+require the target host. No Intel-core rebuild is needed.
