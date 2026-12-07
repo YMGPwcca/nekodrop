@@ -6,16 +6,21 @@
 #include "awdl_fcs.h"
 #include "awdl_link_wire.h"
 #include "awdl_action_policy.h"
+#include "awdl_ipv6.h"
+#include <cstdlib>
 
 #include <array>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 
-// Experimental fixed-channel action exchange. No data frame injection,
-// public socket, regulatory override, TAP or network association.
+// Experimental fixed-channel action exchange, or explicit bounded IPv6 data probe.
+// No public socket, regulatory override or infrastructure association.
 bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
   namespace link = neko::awdl_link;
+  const char *mode=std::getenv("NEKO_AWDL_DATA");
+  const bool data_mode=mode && std::string_view(mode)=="1";
   if (fd<3 || !neko_link_valid_fd(fd)) {
     error="AWDL needs a private inherited Unix seqpacket socket"; return false;
   }
@@ -52,14 +57,15 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
   struct LinkState {
     link::Mac address{};
     bool filter=false,addr=false,ch=false,ready=false;
-    unsigned forwarded=0,dropped=0;
+    unsigned forwarded=0,dropped=0,data_rx=0,data_tx=0;
     bool io_error=false;
   };
   auto state=std::make_shared<LinkState>();
-  set_rx_handler([state,fd](const RxFrame &f) {
+  set_rx_handler([state,fd,data_mode](const RxFrame &f) {
     if (!state->ready || f.channel!=link::channel || !f.data || f.len<40) return;
     const size_t len=awdl::strip_valid_fcs(f.data,f.len);
-    if (!link::action({f.data,len}) ||
+    const bool is_data=data_mode && neko_awdl_ipv6(f.data,len,state->address.data(),0);
+    if ((!is_data && !link::action({f.data,len})) ||
         std::equal(state->address.begin(),state->address.end(),f.data+10)) return;
     // Do not forward other clients' unicast frames.
     if (!(f.data[4]&1) &&
@@ -68,7 +74,7 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     out[2]=10; out[4]=0x22; out[9]=static_cast<uint8_t>(f.dbm);
     std::copy_n(f.data,len,out.begin()+10);
     const int r=neko_link_send(fd,RADIO_LINK_RX,out.data(),10+len);
-    if (r==1) ++state->forwarded;
+    if (r==1) { ++state->forwarded; if (is_data) ++state->data_rx; }
     else if (r==0) ++state->dropped;
     else if (errno!=EPIPE && errno!=ECONNRESET) state->io_error=true;
   });
@@ -78,6 +84,7 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     const uint64_t end=now_us()+30000000;
     const uint64_t handshake_end=now_us()+5000000;
     uint64_t last_tx=0;
+    unsigned actions=0;
     neko_link_packet p{};
     while (now_us()<end) {
       if (!radio_ok() || state->io_error) {
@@ -111,18 +118,27 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
             }
             state->ch=true; break;
           case RADIO_LINK_TX: {
-            const auto f=link::tx_action(data,state->address);
+            auto f=link::tx_action(data,state->address);
+            bool is_data=false;
+            if (f.empty() && data_mode && data.size()>=9 &&
+                !data[0] && !data[1] && data[2]==9 && !data[3] &&
+                data[4]==4 && !data[5] && !data[6] && !data[7] &&
+                neko_awdl_ipv6(data.data()+9,data.size()-9,state->address.data(),1)) {
+              f=data.subspan(9);is_data=true;
+            }
             const uint64_t now=now_us();
-            // Bound action traffic: at most one per 10 ms, 300 per session.
+            // Keep action-only policy unchanged; bounded opt-in IPv6 data.
             if (!state->ready || f.empty() || !radio_ok() ||
-                (last_tx && now-last_tx<10000) || _tx_stats.submitted>=300) {
-              error="AWDL action TX rejected by session policy"; return false;
+                (last_tx && now-last_tx<10000) ||
+                (is_data ? state->data_tx>=64 : actions>=300)) {
+              error="AWDL TX rejected by session policy"; return false;
             }
             TxRate rate; rate.kind=TxRate::Legacy; rate.mbps_x2=12;
             if (!transmit(f.data(),f.size(),rate)) {
               error="AWDL action TX submission failed"; return false;
             }
             last_tx=now;
+            if (is_data) ++state->data_tx; else ++actions;
             break;
           }
           default:
@@ -149,12 +165,15 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
        " failed="+std::to_string(_tx_stats.failed)+
        " AWDL RX forwarded="+std::to_string(state->forwarded)+
        " dropped="+std::to_string(state->dropped));
+  if (data_mode) _log("P3c2 radio data TX="+std::to_string(state->data_tx)+
+                     " RX forwarded="+std::to_string(state->data_rx));
   if (!exchange) return false;
   if (!eof || !state->ready || !healthy() || _dataq.queued || _cmdq.queued ||
       !_tx_stats.submitted || !_tx_stats.acked ||
       _tx_stats.completed!=_tx_stats.submitted || state->io_error || state->dropped) {
     error="AWDL radio link did not complete cleanly"; return false;
   }
-  _log("P3c1 real OWL action TX and radio link PASS; peer validation is reported by OWL");
+  _log(data_mode ? "P3c2 radio link completed; IPv6 results reported by OWL and ping" :
+                   "P3c1 real OWL action TX and radio link PASS; peer validation is reported by OWL");
   return true;
 }

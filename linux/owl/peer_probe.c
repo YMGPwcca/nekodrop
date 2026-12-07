@@ -7,6 +7,7 @@
 #include "log.h"
 #include "rx_diagnostics.h"
 #include "rssi_policy.h"
+#include "data_probe.h"
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
@@ -123,6 +124,7 @@ static int hello(int fd) {
 int main(int argc,char **argv) {
   log_set_level(LOG_ERR);
   if (argc==2 && !strcmp(argv[1],"--self-test")) return selftest();
+  if (argc==2 && !strcmp(argv[1],"--data-self-test")) return data_selftest();
   signed char threshold=RSSI_THRESHOLD_DEFAULT;
   if (argc!=1 && !(argc==3 && !strcmp(argv[1],"--rssi-threshold") &&
                     neko_rssi_parse(argv[2],&threshold))) {
@@ -138,9 +140,12 @@ int main(int argc,char **argv) {
   const int fd=(int)num;
   if (hello(fd)<0) {fprintf(stderr,"OWL radio HELLO missing or incompatible\n");return 1;}
   struct ether_addr self;
+  struct data_probe dp;
+  const int tap_mode=data_probe_init(&dp,&self);
+  if(tap_mode<0){fprintf(stderr,"Invalid inherited TAP setup\n");return 1;}
   const struct ether_addr filter=AWDL_BSSID;
   const uint8_t ch=6;
-  if (make_mac(&self)<0 ||
+  if ((!tap_mode && make_mac(&self)<0) ||
       neko_link_send(fd,RADIO_LINK_SET_BSSID_FILTER,filter.ether_addr_octet,6)!=1 ||
       neko_link_send(fd,RADIO_LINK_SET_ADDRESS,self.ether_addr_octet,6)!=1 ||
       neko_link_send(fd,RADIO_LINK_SET_CHANNEL,&ch,1)!=1) {
@@ -162,7 +167,10 @@ int main(int argc,char **argv) {
       int r=neko_link_recv(fd,&p);
       if (r==0) break;
       if (r<0 || p.header.type!=RADIO_LINK_RX) {failed=1;break;}
-      if (parse(&s,p.payload,p.header.length,&d)==RX_OK) ++parsed;
+      if (tap_mode && p.header.length>=11 &&
+          (p.payload[10]==8 || p.payload[10]==0x88)) {
+        if(data_rx(&dp,&s,p.payload,p.header.length)<0){failed=1;break;}
+      } else if (parse(&s,p.payload,p.header.length,&d)==RX_OK) ++parsed;
       else ++rejected;
     }
     if (failed) break;
@@ -182,8 +190,11 @@ int main(int argc,char **argv) {
       if (mif) next_mif=now+524288;
       else next_psf=now+(uint64_t)s.psf_interval*1024;
     }
-    struct pollfd w={fd,POLLIN,0};
-    if (poll(&w,1,5)<0 && errno!=EINTR) {failed=1;break;}
+    if(tap_mode && (data_read(&dp,&s,now)<0 ||
+       data_send(&dp,&s,&ieee,fd,now,&last_send,valid)<0)){failed=1;break;}
+    struct pollfd w[2]={{fd,POLLIN,0},{dp.fd,POLLIN,0}};
+    // A 5ms tick services scheduling and the TAP without busy-looping on a full queue.
+    if (poll(w,1,5)<0 && errno!=EINTR) {failed=1;break;}
   }
   printf("OWL action TX=%u parsed RX=%u rejected RX=%u valid-peer events=%u\n",sent,parsed,rejected,valid);
   printf("OWL RSSI filter: threshold=%d dBm grace=%d dB; action version expected=0x%02x\n",
@@ -191,8 +202,15 @@ int main(int argc,char **argv) {
   rx_diag_print(&d,stdout);
   if (valid && parsed) puts("P3c1 OWL peer discovery PASS");
   else puts("P3c1 OWL peer not confirmed (no nearby AWDL peer or incompatible channel/parser)");
+  if(tap_mode) {
+    printf("P3c2 TAP IPv6: host TX=%u AWDL TX=%u TAP RX=%u invalid/drop=%u expired=%u unknown-peer=%u\n",
+           dp.host_tx,dp.tx,dp.rx,dp.invalid,dp.expired,dp.rx_unknown);
+    if(dp.tx && dp.rx) puts("P3c2 bidirectional IPv6 data reached the TAP");
+    else puts("P3c2 IPv6 data exchange not yet confirmed");
+    close(dp.fd);
+  }
   fflush(stdout);
   awdl_peers_free(s.peers.peers);
   close(fd);
-  return failed || !sent ? 1 : 0;
+  return failed || !sent || (tap_mode && (!dp.tx || !dp.rx)) ? 1 : 0;
 }

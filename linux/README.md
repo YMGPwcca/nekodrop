@@ -344,3 +344,56 @@ rejection and the existing peer RSSI grace. Three OWL CTest tests are now
 expected. The standalone argument-policy fixture was checked locally
 with GCC and ASan/UBSan; full OWL build and over-air discovery still
 require the target host. No Intel-core rebuild is needed.
+
+## P3c2: isolated TAP and link-local IPv6 data probe
+
+Hardware result at 0d2eddf with threshold -85 dBm: all 3 OWL tests,
+210 successful action TX completions, 126/126 actions parsed, two valid
+peer events (not necessarily two unique devices), no socket drops, and
+successful recovery FLR/iwlwifi restore. Peer source was not verified
+against a specific phone. AWDL discovery is confirmed on the target.
+
+Rebuild the Intel core and the pinned OWL probe:
+
+    cmake -S linux -B build-linux-p0 -DCMAKE_BUILD_TYPE=Release -DNEKO_BUILD_IWX_CORE=ON
+    cmake --build build-linux-p0 -j
+    ctest --test-dir build-linux-p0 --output-on-failure
+    bash linux/prepare-owl.sh
+
+Then on a local terminal, with your own peer ready and an alternate
+internet connection:
+
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --data-probe
+
+The opt-in data mode creates a temporary network namespace and a nonpersistent
+awdl0 TAP, MTU 1280, shared locally administered MAC and matching EUI-64
+IPv6 link-local address. No IPv4 address, forwarding, default route,
+host interface or router advertisement/autoconfiguration is installed.
+OWL is unprivileged inside the namespace and uses its existing data
+generator and unicast/multicast scheduling helpers. The narrow receive
+decoder accepts single-MSDU AWDL IPv6 frames, verifies lengths and addresses
+and writes exact-length Ethernet frames to TAP only from known valid peers.
+It deliberately does not use the legacy unbounded A-MSDU output parser.
+Only ordinary link-local IPv6 and link-local multicast are allowed; no
+aggregation, HT-control, channel changes, or additional RF authorization.
+Up to 64 data submissions, 16 queued packets, and the existing 20-second
+session duration bound the trial. Action-only mode is still the default.
+
+The launcher sends three ICMPv6 echo requests to ff02::1 on the isolated
+AWDL link; specify --peer-ip with your own known link-local peer address
+for unicast instead. Multicast loopback is disabled, and both RF TX and
+RX-to-TAP counters must be nonzero for the complete test to pass. Some
+devices do not reply to multicast echo. Missing
+echo is inconclusive, not proof of a broken radio. Look for separate
+P3c2 TAP host TX, AWDL TX, TAP RX, and kernel echo round-trip results.
+A radio completion alone is not proof of delivery. No packet capture,
+AirDrop service or file transfer is enabled. The data path is an early
+fixed-channel implementation, not the complete NekoDrop data plane.
+
+Requires Python 3.12+, iproute2, iputils ping, sysctl and /dev/net/tun.
+The namespace is removed on normal/error/interrupt cleanup; SIGKILL
+or kernel failure can leave a namespace behind. Inspect ip netns list
+and remove only the printed temporary namespace after the process exits.
+The shared frame-policy fixture passed local C/C++ GCC and ASan/UBSan,
+and EUI-64/Python syntax checks passed. The full build, Linux TAP creation,
+and RF IPv6 exchange have not yet been tested on target hardware.

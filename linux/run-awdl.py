@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Launch an isolated privileged radio and unprivileged OWL action probe."""
 import argparse
+from contextlib import nullcontext
+import ipaddress
+from awdl_tap import TapSession
 import os
 from pathlib import Path
 import re
@@ -15,7 +18,19 @@ def main():
     p.add_argument("--bdf", required=True)
     p.add_argument("--rssi-threshold", type=int, default=-65, metavar="DBM",
                    help="OWL probe RSSI threshold, -90 to -65 dBm (default -65)")
+    p.add_argument("--data-probe", action="store_true",
+                   help="explicit isolated TAP/IPv6 test on channel 6")
+    p.add_argument("--peer-ip", help="optional known test peer's link-local IPv6 address")
     args = p.parse_args()
+    target = "ff02::1"
+    if args.peer_ip:
+        try:
+            addr = ipaddress.IPv6Address(args.peer_ip)
+            if not args.data_probe or not addr.is_link_local or "%" in args.peer_ip:
+                raise ValueError()
+            target = str(addr)
+        except ValueError:
+            p.error("--peer-ip requires --data-probe and a link-local IPv6 address without zone")
     if not -90 <= args.rssi_threshold <= -65:
         p.error("--rssi-threshold must be between -90 and -65 dBm")
     if os.geteuid() != 0 or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", args.bdf):
@@ -32,27 +47,56 @@ def main():
     if not all(x.is_file() and os.access(x, os.X_OK) for x in (radio_bin, owl_bin)):
         p.error("build the radio and pinned OWL probe before using sudo")
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    radio = owl = None
+    radio = owl = ping = None
+    tap = TapSession() if args.data_probe else None
     owl_rc = radio_rc = 1
+    ping_rc = None
+    cleanup_ok = True
     try:
+        if tap:
+            if target == tap.address:
+                raise RuntimeError('test peer must not be the local TAP address')
+            tap.setup()
         radio = subprocess.Popen(
             ["bash", str(root / "linux/vfio-smoke.sh"), "--accept-awdl-link",
              args.bdf, str(radio_bin)],
             cwd=root, pass_fds=(a.fileno(),), start_new_session=True,
-            env=dict(os.environ, NEKO_RADIO_FD=str(a.fileno())))
+            env=dict(os.environ, NEKO_RADIO_FD=str(a.fileno()),
+                     NEKO_AWDL_DATA="1" if tap else "0"))
         a.close()
-        owl = subprocess.Popen(
-            [str(owl_bin), "--rssi-threshold", str(args.rssi_threshold)],
-            cwd=root, pass_fds=(b.fileno(),),
-            start_new_session=True, user=uid, group=gid, extra_groups=[],
-            env={"PATH": os.defpath, "LANG": "C", "NEKO_RADIO_FD": str(b.fileno())})
+        owl_env = {"PATH": os.defpath, "LANG": "C", "NEKO_RADIO_FD": str(b.fileno())}
+        fds = (b.fileno(),)
+        if tap:
+            fds += (tap.fd,)
+            owl_env.update(NEKO_TAP_FD=str(tap.fd), NEKO_TAP_MAC=tap.mac.hex())
+        with tap.enter() if tap else nullcontext():
+            owl = subprocess.Popen(
+                [str(owl_bin), "--rssi-threshold", str(args.rssi_threshold)],
+                cwd=root, pass_fds=fds, start_new_session=True,
+                user=uid, group=gid, extra_groups=[], env=owl_env)
         b.close()
+        if tap:
+            # Give OWL time to discover peers and synchronize. No host routes.
+            try:
+                owl_rc = owl.wait(timeout=7)
+            except subprocess.TimeoutExpired:
+                print(f"P3c2 IPv6 echo test: {target}%awdl0", flush=True)
+                ping = tap.ping(target)
         owl_rc = owl.wait(timeout=40)
-    except (KeyboardInterrupt, subprocess.TimeoutExpired, OSError) as e:
+        if ping:
+            ping_rc = ping.wait(timeout=10)
+    except (KeyboardInterrupt, subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError, RuntimeError) as e:
         print(f"AWDL probe interrupted/failed: {e}", file=sys.stderr)
     finally:
         a.close()
         b.close()
+        if ping is not None and ping.poll() is None:
+            ping.terminate()
+            try:
+                ping.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                ping.kill()
+                ping.wait()
         if owl is not None and owl.poll() is None:
             owl.terminate()
             try:
@@ -70,8 +114,20 @@ def main():
                 except subprocess.TimeoutExpired:
                     print("Radio wrapper did not exit; inspect driver state locally, reboot if needed.",
                           file=sys.stderr)
-        print(f"P3c1 process exits: OWL={owl_rc}, radio/rollback={radio_rc}")
-    return 0 if owl_rc == radio_rc == 0 else 1
+        if tap:
+            try:
+                tap.close()
+            except (OSError, subprocess.CalledProcessError) as e:
+                print(f"TAP cleanup failed: {e}", file=sys.stderr)
+                cleanup_ok = False
+            print(f"P3c2 process exits: OWL={owl_rc}, radio/rollback={radio_rc}, IPv6 ping={ping_rc}")
+            if owl_rc == radio_rc == ping_rc == 0 and cleanup_ok:
+                print("P3c2 kernel IPv6 echo round-trip PASS")
+            else:
+                print("P3c2 IPv6 echo round-trip not confirmed; inspect TAP/data counters")
+        else:
+            print(f"P3c1 process exits: OWL={owl_rc}, radio/rollback={radio_rc}")
+    return 0 if cleanup_ok and owl_rc == radio_rc == 0 and (not tap or ping_rc == 0) else 1
 
 if __name__ == "__main__":
     sys.exit(main())
