@@ -26,3 +26,10 @@ if(BUILD_TESTING)
   find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
   add_test(NAME linux_doctor_fixture COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/doctor_test.py)
 endif()
+
+# P1a: isolated VFIO transport smoke test (never claims a device itself).
+add_executable(neko_vfio_probe vfio_probe.cpp)
+target_compile_options(neko_vfio_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
+if(BUILD_TESTING)
+  add_test(NAME linux_vfio_fixture COMMAND neko_vfio_probe --self-test)
+endif()

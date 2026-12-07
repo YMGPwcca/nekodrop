@@ -43,3 +43,30 @@ station state machine, radio daemon, or Windows app yet.
 P0 builds against the existing two upstream interface headers. It is not
 proof that the rest of the Windows source compiles on Linux. The PCI doctor
 reports candidate hardware and group membership; it does not decide support.
+
+## P1a: AX210 VFIO hardware transport smoke test
+
+This experimental test is restricted to PCI ID 8086:2725, a singleton IOMMU
+group and FLR-only reset. It requires the legacy VFIO type1v2 container API,
+coherent DMA and 4 KiB host/IOMMU pages. It checks PCI identity, disabled bus
+mastering, BAR0/IRQ metadata and the Intel CSR_HW_REV register, then maps and
+unmaps a 64 KiB DMA arena at a fixed test IOVA. It does not program registers,
+enable bus mastering, load firmware, exercise device DMA or transmit frames.
+The offline fixture tests input and bounds checks, not actual VFIO ioctls.
+
+Build with the commands above; CTest includes the new linux_vfio_fixture.
+Run hardware tests only from a local terminal on a test machine, preferably
+with Ethernet or USB tethering. The helper temporarily disconnects Wi-Fi
+and binds only the explicitly chosen AX210 to vfio-pci. It attempts to
+restore iwlwifi, driver_override and reset_method on normal exit, failure,
+INT, TERM or HUP. Hard kills, hangs and power loss are not covered; be ready
+to reboot locally. Nothing is written to boot configuration. Do not run over
+an SSH connection using the tested interface.
+
+    sudo bash linux/vfio-smoke.sh --accept-wifi-disconnect 0000:c0:00.0 ./build-linux-p0/neko_vfio_probe
+
+Replace the BDF with the actual AX210 PCI address. The probe by itself
+refuses any device not already bound to vfio-pci and does not bind drivers.
+No no-IOMMU fallback, unsafe VFIO options, bus reset, or permanent driver
+override is permitted. If the legacy API is unavailable, stop and evaluate
+iommufd/cdev instead. Real hardware success and restoration are still untested.
