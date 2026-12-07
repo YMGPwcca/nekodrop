@@ -1267,3 +1267,53 @@ AirDrop sender or second radio, use it to discriminate device
 interoperability from RF behavior. Do not assume a nearby peer belongs
 to the operator. This remains discovery-only, no file reception.
 Actual compilation and target hardware behavior need verification.
+
+### P4c2 result and P4c3: correlate the actual test sender
+
+At 6b4b773 the target passed all build fixtures and 65/65 Wi-Fi
+continuity samples. The strict channel gate delivered 248 channel-6
+actions to the node; another 285 actions were heard on channel 149.
+The packet socket submitted 1695 actions and 38 multicast frames,
+with 1694 action and 38 multicast TX status reports and zero raw
+FAIL flags. All 1732 status reports lacked frequency. A multicast
+or NO_ACK status is not confirmation of over-air reception.
+Peak valid peers: 4. Zero AWDL data, mDNS socket RX or HTTPS
+connections. Strict RX did not resolve discovery. Do not conclude
+that the phone received the laptop's frames or that its MAC is
+among those peers.
+
+The previous Android tests exposed wonder0 with a MAC different
+from mosey0/wondertap0. Before the next run, use USB ADB on the
+operator's unlocked phone while the Apple-compatible sharing screen
+is active, and read its CURRENT wonder0 MAC. Do not substitute a
+Bluetooth or infrastructure station address. MACs may rotate.
+
+For bash (or run this block via bash from fish):
+
+    peer_mac=$(adb shell cat /sys/class/net/wonder0/address | tr -d '\r\n')
+    printf 'Own phone candidate: %s\n' "$peer_mac"
+    sudo ./build-linux-p0/owly-kernel-target/release/examples/neko_kernel_coex 0000:c0:00.0 "$peer_mac" --discover "$PWD" --ble-beacon --strict-rx-channel
+
+The optional positional MAC now also enables raw selected-target
+counters before channel and RSSI/peer gates: target-action-freq,
+target-data-freq and target-other-freq, in [6,44,149,other,unknown]
+order. TX status reports are excluded. The existing own-target-seen
+flag still reflects valid AWDL peers only. No payload/address logs,
+no RF or firmware change. If the candidate is absent, inspect
+phone interfaces while the sharing screen is open, then verify on
+an owned known-good Apple sender or an independent monitor radio.
+A zero candidate count is inconclusive if Android uses a different
+transmitter MAC or radio path. Do not identify unrelated peers.
+
+For independent over-air verification, read the generated trial
+GO MAC from /sys/class/net/nekogo0/address while the trial runs,
+and capture only frames with that transmitter and the AWDL BSSID
+on an already configured separate channel-6 monitor. Check the
+same on 149 if available. Never retune the connected AX210 itself.
+Only an independent receiver can verify the actual RF channel
+and delivery; further tuning based solely on local status is not
+justified. A user-controlled 2.4 GHz channel-6 AP can provide a
+separate same-channel comparison if switching the STA manually is
+acceptable; the trial never switches it itself.
+The additional Rust classification fixture and hardware behavior
+still need target validation.

@@ -132,6 +132,49 @@ CHANNEL_STATUS = [
     ]
 ]
 
+TARGET_OBSERVER = [
+    [
+        "Self::start_in_netns(monitor, tap, cfg, peers, None, false)",
+        "Self::start_in_netns(monitor, tap, cfg, peers, None, false, None)"
+    ],
+    [
+        "        strict_rx_channel: bool,\n    ) -> io::Result<Native> {",
+        "        strict_rx_channel: bool,\n        own_target: Option<MacAddr>,\n    ) -> io::Result<Native> {"
+    ],
+    [
+        "                    expected_freq,\n                    diagnostics: Arc::clone(&worker_diagnostics),",
+        "                    expected_freq,\n                    own_target,\n                    diagnostics: Arc::clone(&worker_diagnostics),"
+    ],
+    [
+        "    expected_freq: Option<u16>,\n    diagnostics: Arc<TrialCounters>,",
+        "    expected_freq: Option<u16>,\n    own_target: Option<MacAddr>,\n    diagnostics: Arc<TrialCounters>,"
+    ],
+    [
+        "    rx_data_for_us: AtomicU64,",
+        "    rx_data_for_us: AtomicU64,\n    target_action_freq: [AtomicU64; 5],\n    target_data_freq: [AtomicU64; 5],\n    target_other_freq: [AtomicU64; 5],"
+    ],
+    [
+        "// Count only direct IPv6/UDP headers",
+        "// Compare only the operator-selected transmitter, never collect a list\n// of other addresses. Management/data headers carry addr2; control does not\n// necessarily carry it and is not counted.\nfn from_own_target(bytes: &[u8], target: Option<MacAddr>) -> bool {\n    use owly_awdl::frame::{parse_header, fc};\n    target.is_some_and(|mac| parse_header(bytes).is_some_and(|h|\n        matches!(h.fc & fc::TYPE, fc::TYPE_MANAGEMENT | fc::TYPE_DATA) && h.src == mac))\n}\n\n// Count only direct IPv6/UDP headers"
+    ],
+    [
+        "\"rx-action-freq[6,44,149,other,unknown]={:?} rx-data-freq={:?} rx-data-for-us={} \",",
+        "\"rx-action-freq[6,44,149,other,unknown]={:?} rx-data-freq={:?} rx-data-for-us={} \",\n            \"target-action-freq={:?} target-data-freq={:?} target-other-freq={:?} \","
+    ],
+    [
+        "            action, data, value(&self.rx_data_for_us),\n            value(&self.tx_action_submit)",
+        "            action, data, value(&self.rx_data_for_us),\n            std::array::from_fn::<u64, 5, _>(|i| value(&self.target_action_freq[i])),\n            std::array::from_fn::<u64, 5, _>(|i| value(&self.target_data_freq[i])),\n            std::array::from_fn::<u64, 5, _>(|i| value(&self.target_other_freq[i])),\n            value(&self.tx_action_submit)"
+    ],
+    [
+        "                        match wire {\n                            Ok(Wire::Action",
+        "                        // Count the known target before the fixed-channel and\n                        // RSSI/peer gates. Ordinary frames from that MAC are\n                        // distinguished from parsed AWDL; do not retain bytes.\n                        if from_own_target(rx.frame, self.own_target) {\n                            let i = freq_slot(rx.freq);\n                            match &wire {\n                                Ok(Wire::Action { .. }) => count(&self.diagnostics.target_action_freq[i]),\n                                Ok(Wire::Data { .. }) => count(&self.diagnostics.target_data_freq[i]),\n                                _ => count(&self.diagnostics.target_other_freq[i]),\n                            }\n                        }\n                        match wire {\n                            Ok(Wire::Action"
+    ],
+    [
+        "    #[test]\n    fn tx_status_radiotap_and_channel_gate() {",
+        "    #[test]\n    fn selected_target_transmitter_only() {\n        let target = MacAddr([2, 1, 2, 3, 4, 5]);\n        let mut raw = [0u8; 24];\n        raw[0] = 0xd0;\n        raw[10..16].copy_from_slice(&target.0);\n        assert!(from_own_target(&raw, Some(target)));\n        assert!(!from_own_target(&raw, None));\n        assert!(!from_own_target(&raw, Some(MacAddr([2; 6]))));\n        assert!(!from_own_target(&raw[..15], Some(target)));\n        raw[0] = 0xd4; // control ACK is not a management/data header\n        assert!(!from_own_target(&raw, Some(target)));\n        raw[0] = 0x08;\n        assert!(from_own_target(&raw, Some(target)));\n    }\n\n    #[test]\n    fn tx_status_radiotap_and_channel_gate() {"
+    ]
+]
+
 def apply(source, pairs):
     for old, new in pairs:
         if source.count(old) != 1:
@@ -159,12 +202,12 @@ if __name__ == '__main__':
                 raise AssertionError('ambiguous anchors accepted')
         # The extra stage expects the existing native namespace/telemetry patches.
         # Validate distinct anchors on the real pinned source at build time.
-        for old, new in CHANNEL_STATUS:
+        for old, new in CHANNEL_STATUS + TARGET_OBSERVER:
             assert old != new
         print('Private Owly aggregate telemetry patch fixture PASS')
     elif len(sys.argv) == 3:
         native, driver = map(Path, sys.argv[1:])
-        n = apply(apply(native.read_text(), NATIVE), CHANNEL_STATUS)
+        n = apply(apply(apply(native.read_text(), NATIVE), CHANNEL_STATUS), TARGET_OBSERVER)
         d = apply(driver.read_text(), DRIVER)
         native.write_text(n)
         driver.write_text(d)

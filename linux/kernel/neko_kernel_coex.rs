@@ -417,8 +417,8 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, strict
     let (tx, rx) = watch::channel(Vec::new());
     let source = mac.link_local();
     let namespace = if discovery.is_some() { Some(trial.create_namespace()?) } else { None };
-    println!("P4c RX policy: strict-channel={strict_rx_channel}; GO channel 6");
-    let node = Native::start_in_netns(MON, if namespace.is_some() { NS_TAP } else { TAP }, cfg, tx, namespace.as_ref(), strict_rx_channel)?;
+    println!("P4c RX policy: strict-channel={strict_rx_channel}; GO channel 6; own-target-observer={}", target.is_some());
+    let node = Native::start_in_netns(MON, if namespace.is_some() { NS_TAP } else { TAP }, cfg, tx, namespace.as_ref(), strict_rx_channel, target)?;
     let failed = node.failed();
     let index = node.index;
     trial.node = Some(node);
