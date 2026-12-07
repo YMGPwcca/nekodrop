@@ -884,3 +884,42 @@ response, STA association and gateway continuity remain unverified
 on hardware. The container cannot clone the repository and has no
 target NIC. A successful preflight is not a guarantee of successful
 post-reset firmware authorization or an interruption-free transition.
+
+### P4a: self-managed PHY preflight
+
+The read-only check at c86abaa refused the operator's actual kernel
+output: global VN, AX210 phy16 self-managed US, managed connection
+on primary channel 149 (5745 MHz, 80 MHz, reported TX power 22 dBm).
+Linux REGULATORY_WIPHY_SELF_MANAGED explicitly permits independent
+FW/driver regulatory domains. Alpha2 inequality alone is not a useful
+kernel preflight failure for a self-managed PHY.
+
+For 5 GHz concurrent preflight, require global alpha2 to equal the
+declared physical country, inspect both global and selected PHY rule
+tables, and require each requested 20 MHz channel to be fully covered
+by an unconditional rule in both. Compare the reported per-channel
+power limit to the more restrictive rule limit. Reject missing rules,
+NO-IR, radar, indoor-only, unsupported rule flags, insufficient
+bandwidth or excessive reported power. A different PHY alpha2 is
+accepted only for a known self-managed domain. The fixture uses the
+relevant VN/US rules from the operator's output and synthetic PHY
+channel rows. No device settings are modified by the check.
+
+This is a **kernel-side preflight only**, not permission to transmit
+with a mismatched firmware domain after PCI reset. The userspace radio
+does not yet implement a verified independent TX power clamp or
+full regulatory rule enforcement. The existing C++ firmware MCC API
+request for the actual country, passive scan and strict country/active
+channel gates remain unchanged. If firmware still refuses VN, stop and
+restore; do not fake the country or infer RF power from the old
+iwlwifi setting. The initial station remains 20 MHz WPA2/DHCP, not
+the former 80 MHz kernel connection.
+
+    python3 linux/sta_session.py --check --bdf 0000:c0:00.0 --reg-country VN --channel 6
+
+If the preflight passes, rebuild the radio if the c86abaa C++ changes
+have not yet been built. Then run the existing --keep-wifi command.
+Preflight cannot guarantee the MCC API response or a seamless Wi-Fi
+handoff. The updated Python regression and original profile fixtures
+passed locally. No actual kernel PHY, firmware power, or station
+association was tested in the container.

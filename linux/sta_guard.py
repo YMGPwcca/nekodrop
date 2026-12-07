@@ -6,44 +6,101 @@ import time
 from pathlib import Path
 
 
-def effective_country(reg, phy):
+def regulatory_sections(reg):
+    sections = {}
     section = None
-    countries = {}
     for line in reg.splitlines():
         line = line.strip()
         if line == 'global':
             section = 'global'
-        elif match := re.fullmatch(r'phy#(\d+)(?:\s+\([^)]*\))?', line):
+            self_managed = False
+        elif match := re.fullmatch(r'phy#(\d+)(?:\s+\(([^)]*)\))?', line):
             section = 'phy' + match[1]
+            self_managed = match[2] == 'self-managed'
         elif match := re.match(r'^country ([A-Z0-9]{2}):', line):
             if section is not None:
-                if section in countries:
+                if section in sections:
                     raise RuntimeError('ambiguous kernel regulatory domain')
-                countries[section] = match[1]
-    return countries.get(phy, countries.get('global', 'unknown'))
+                sections[section] = (match[1], self_managed, [])
+        elif line.startswith('(') and section in sections:
+            sections[section][2].append(line)
+    return sections
+
+
+def effective_country(reg, phy):
+    sections = regulatory_sections(reg)
+    return sections.get(phy, sections.get('global', ('unknown', False, [])))[0]
+
+
+def channel_frequency(ch):
+    return (2407 if ch <= 13 else 5000) + 5 * ch
+
+
+# Only unconditional 20 MHz operation is covered. Width-related flags
+# for wider channels are harmless; unknown flags fail closed.
+WIDTH_FLAGS = {'AUTO-BW', 'NO-HT40MINUS', 'NO-HT40PLUS', 'NO-HT40',
+               'NO-80MHZ', 'NO-160MHZ', 'NO-320MHZ'}
+RULE = re.compile(r'^\(\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)'
+                  r'\s*@\s*(\d+(?:\.\d+)?)\s*\),\s*'
+                  r'\(\s*(?:N/A|\d+(?:\.\d+)?)\s*,\s*'
+                  r'(-?\d+(?:\.\d+)?)\s*\),\s*\(N/A\)(.*)$')
+
+
+def rule_power(lines, ch, label):
+    freq = channel_frequency(ch)
+    limits = []
+    for line in lines:
+        match = RULE.fullmatch(line)
+        if not match:
+            # Rules with CAC times or unsupported formats do not authorize TX.
+            continue
+        low, high, width, power = map(float, match.groups()[:4])
+        if low > freq - 10 or high < freq + 10 or width < 20:
+            continue
+        flags = {flag.strip().upper() for flag in match[5].split(',') if flag.strip()}
+        if flags <= WIDTH_FLAGS:
+            limits.append(power)
+    if not limits:
+        raise RuntimeError(f'{label} has no unconditional 20 MHz rule for channel {ch}; no takeover')
+    return min(limits)
 
 
 def check_channels(info, channels):
+    powers = {}
     for ch in sorted(set(channels)):
-        freq = (2407 if ch <= 13 else 5000) + 5 * ch
+        freq = channel_frequency(ch)
         rows = re.findall(r'^\s*\*\s+' + str(freq) + r'\s+MHz\s+\[' + str(ch) +
                           r'\]([^\r\n]*)$', info, re.MULTILINE)
         if len(rows) != 1:
             raise RuntimeError(f'kernel has no unambiguous channel {ch} entry; no takeover')
         flags = rows[0].lower()
-        if any(flag in flags for flag in ('disabled', 'no ir', 'radar', 'no 20mhz', 'no 20 mhz')):
+        if any(flag in flags for flag in ('disabled', 'no ir', 'no-ir', 'radar', 'no 20mhz',
+                                         'no 20 mhz', 'no-20mhz', 'passive', 'indoor', 'no outdoor')):
             raise RuntimeError(f'kernel channel {ch} is restricted or requires radar handling; no takeover')
-        if not re.search(r'\(\s*\d+(?:\.\d+)?\s+dbm\s*\)', flags):
+        match = re.search(r'\(\s*(-?\d+(?:\.\d+)?)\s+dbm\s*\)', flags)
+        if not match:
             raise RuntimeError(f'kernel channel {ch} has no TX power limit; no takeover')
+        powers[ch] = float(match[1])
+    return powers
 
 
 def check_regulatory(reg, info, phy, country, channels):
-    domain = effective_country(reg, phy)
+    sections = regulatory_sections(reg)
+    global_domain, _, global_rules = sections.get('global', ('unknown', False, []))
+    domain, self_managed, phy_rules = sections.get(phy, (global_domain, False, global_rules))
+    powers = check_channels(info, channels)
     if any(ch > 14 for ch in channels):
-        if not re.fullmatch(r'[A-Z]{2}', country) or country == 'ZZ' or domain != country:
-            raise RuntimeError(f'kernel {phy} country={domain}, declared={country or "unset"}; '
-                               '5 GHz refused before takeover. Check actual router region or use 2.4 GHz.')
-    check_channels(info, channels)
+        if not re.fullmatch(r'[A-Z]{2}', country) or country == 'ZZ' or global_domain != country:
+            raise RuntimeError(f'global country={global_domain}, declared={country or "unset"}; '
+                               '5 GHz refused before takeover')
+        if domain != country and (not self_managed or not re.fullmatch(r'[A-Z]{2}', domain) or domain == 'ZZ'):
+            raise RuntimeError(f'kernel {phy} country={domain} is not a known self-managed domain; no takeover')
+        for ch, power in powers.items():
+            limit = min(rule_power(global_rules, ch, 'global ' + country),
+                        rule_power(phy_rules, ch, phy + ' ' + domain))
+            if power > limit:
+                raise RuntimeError(f'kernel channel {ch} power {power:g} dBm exceeds '
+                                   f'common limit {limit:g} dBm; no takeover')
     return domain
 
 
@@ -58,6 +115,9 @@ def inspect_kernel(iface, country, channels):
         raise RuntimeError('install iw on the Linux host for read-only preflight') from exc
     domain = check_regulatory(reg, info, phy, country, channels)
     print(f'P4 kernel regulatory preflight PASS: {phy}, country={domain}, channels={sorted(set(channels))}', flush=True)
+    if any(ch > 14 for ch in channels) and domain != country:
+        print(f'P4 global/PHY 20 MHz rule intersection PASS ({country}/{domain}); '
+              f'firmware must still confirm {country} after takeover before any TX', flush=True)
 
 
 def restore_wifi(bdf, profile, pci_interface, nm, gateway, reachable, timeout=30,

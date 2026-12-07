@@ -2,12 +2,19 @@
 from sta_guard import effective_country, check_regulatory, check_channels, restore_wifi
 
 REG = '''global
-country 00: DFS-UNSET
-    (2402 - 2472 @ 40), (N/A, 20), (N/A)
+country VN: DFS-FCC
+    (2400 - 2483 @ 40), (N/A, 23), (N/A)
+    (5150 - 5250 @ 80), (N/A, 23), (N/A), NO-OUTDOOR, AUTO-BW
+    (5725 - 5850 @ 80), (N/A, 30), (N/A), AUTO-BW
 phy#0 (self-managed)
-country US: DFS-FCC
+country US: DFS-UNSET
+    (2402 - 2437 @ 40), (6, 22), (N/A), AUTO-BW, NO-HT40MINUS, NO-80MHZ, NO-160MHZ
+    (2422 - 2462 @ 40), (6, 22), (N/A), AUTO-BW, NO-80MHZ, NO-160MHZ
+    (5735 - 5755 @ 80), (6, 22), (N/A), AUTO-BW, NO-HT40MINUS, NO-160MHZ, NO-320MHZ
 phy#1 (self-managed)
 country VN: DFS-UNSET
+    (2400 - 2483 @ 40), (N/A, 23), (N/A)
+    (5725 - 5850 @ 80), (N/A, 30), (N/A), AUTO-BW
 '''
 INFO = '''Band 1:
     Frequencies:
@@ -33,11 +40,21 @@ def rejects(fn):
 
 assert effective_country(REG, 'phy0') == 'US'
 assert effective_country(REG, 'phy1') == 'VN'
-assert effective_country(REG, 'phy7') == '00'
+assert effective_country(REG, 'phy7') == 'VN'
 assert effective_country('global\ncountry VN: DFS-UNSET\n', 'phy0') == 'VN'
 assert check_regulatory(REG, INFO, 'phy1', 'VN', [6, 149]) == 'VN'
 assert check_regulatory(REG, INFO, 'phy0', 'VN', [6]) == 'US'
-rejects(lambda: check_regulatory(REG, INFO, 'phy0', 'VN', [6, 149]))
+assert check_regulatory(REG, INFO, 'phy0', 'VN', [6, 149]) == 'US'
+rejects(lambda: check_regulatory(REG.replace('country VN:', 'country DE:', 1), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG.replace('phy#0 (self-managed)', 'phy#0'), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG.replace('country US:', 'country 00:'), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG.replace('(5725 - 5850 @ 80)', '(5725 - 5750 @ 80)', 1), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG.replace('(5725 - 5850 @ 80)', '(5725 - 5850 @ 10)', 1), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG.replace('(N/A, 30), (N/A), AUTO-BW', '(N/A, 20), (N/A), AUTO-BW', 1), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG.replace('(5735 - 5755 @ 80), (6, 22), (N/A)', '(5735 - 5755 @ 80), (6, 22), (N/A), NO-IR'), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG.replace('(5735 - 5755 @ 80), (6, 22), (N/A)', '(5735 - 5755 @ 80), (6, 22), (0 ms)'), INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG, INFO.replace('(22.0 dBm)', '(23.0 dBm)'), 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG, INFO.replace('(22.0 dBm)', '(22.0 dBm) (passive scan)'), 'phy0', 'VN', [6, 149]))
 rejects(lambda: check_regulatory(REG, INFO, 'phy1', '', [149]))
 for ch in (7, 44, 52, 153, 161):
     rejects(lambda ch=ch: check_channels(INFO, [ch]))
