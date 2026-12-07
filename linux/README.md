@@ -672,3 +672,59 @@ may expire if no peer is available in the common multicast slots.
 The independent clock fixture passed C/C++ Release and ASan/UBSan.
 The expanded deferred mDNS fixture passed C Release and ASan/UBSan.
 Full integrated build and RF timing are unverified locally.
+
+### P3c3a: bidirectional discovery and rendezvous progress
+
+At 14dbdd6, all 15 Linux and 10 OWL tests passed on CachyOS. All 95
+accepted action frames yielded independent peer clocks, 19 MIFs were
+aligned, and 13/13 submitted multicast data frames were in predicted
+peer windows. 21 of 34 queued IPv6 frames expired, only three MIFs
+were received, and just one inbound mDNS frame reached TAP. All
+619 TX completions and recovery FLR succeeded. No AirDrop PTR or
+remote HTTPS connection was observed in that trial. The earlier
+six PTR packets on channel 6 remain a separate valid observation.
+RSSI was -79 to -73 dBm; the actual phone has not been identified.
+
+Extended discovery can now schedule a MIF using a fresh timing sample
+from a known but incomplete peer that passed the existing OWL action
+parser, rather than waiting for that peer's MIF before aligning ours.
+Data RX/TX still requires a fresh valid peer; the action-only discovery
+change does not authorize unvalidated data. Ready data gets first
+opportunity in a narrow rendezvous window rather than being preempted
+by the 20ms action pacing. Ordinary local link-local multicast
+neighbor solicitation/advertisement uses the discovery windows
+needed for DNS-SD and TCP; unrelated multicast stays in common slots.
+The existing firmware, channel, frame, RSSI and packet budgets remain.
+
+Discovery-only HTTPS now uses the upstream Everyone StatusCode=100
+and application/octet-stream response header. DNS-SD sends up to
+five additional PTR browse queries during the 50-second application
+session and both unicast and multicast replies for relevant QU
+questions, within the announcement budget. It does not connect to
+unidentified remote HTTPS services and still refuses file transfers.
+Aggregate RF and DNS-SD progress prints every ten seconds, without
+printing peer names, addresses or payloads.
+
+Rebuild OWL (11 CTest fixtures) and re-run the actual pinned AirDrop
+engine loopback fixture; no Intel rebuild is necessary:
+
+    bash linux/prepare-owl.sh && bash linux/prepare-airdrop.sh
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --discover-probe --ble-beacon --bt-coex 1 --channel 6
+
+Use your own phone in a controlled comparison. Place it within 30 cm
+of the laptop. Begin with Wi-Fi and Bluetooth off for the first
+10-second progress interval, then turn both on and set Quick Share
+visibility to Everyone for 10 minutes with Share with Apple devices
+enabled. Observe the next intervals, then select a small image and
+open Quick Share's sender list. If appropriate repeat in receive
+mode alone. A remote PTR record by itself does not identify the phone.
+An actual Apple device in Everyone mode would be an independent
+reference, but is not required for this initial comparison.
+Stay on channel 6 until local 5 GHz authorization is resolved.
+
+The new C rendezvous policy fixture passed Release and ASan/UBSan.
+The modified Python wrapper was syntax checked and passed real IPv6
+loopback TLS with local stand-ins for the pinned engine APIs.
+The actual pinned engine fixture, integrated OWL build and over-air
+changes still require target validation. No hardware test was run
+locally.

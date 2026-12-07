@@ -178,6 +178,9 @@ int main(int argc,char **argv) {
   int failed=0;
   unsigned schedule_samples=0,slot6=0,slot44=0,slot149=0,slot_other=0;
   unsigned mif_aligned=0,mif_bootstrap=0;
+  uint64_t next_report=start+10000000;
+  unsigned interval_actions=0;
+  int interval_rssi=-128;
   printf("OWL connected (unprivileged, channel %u); %us AWDL PSF/MIF exchange; RSSI threshold=%d dBm\n",(unsigned)ch,limits.seconds,(int)threshold);fflush(stdout);
   while (clock_time_us()-start<(uint64_t)limits.seconds*1000000) {
     struct neko_link_packet p;
@@ -192,8 +195,12 @@ int main(int argc,char **argv) {
         const uint64_t received=clock_time_us();
         if (parse(&s,p.payload,p.header.length,&d)==RX_OK) {
           ++parsed;
-          if(extended && p.header.length>=10)
+          if(extended && p.header.length>=10) {
             neko_clock_record(&dp.clocks,p.payload+10,p.header.length-10,received);
+            ++interval_actions;
+            const int rssi=(int)(int8_t)p.payload[9];
+            if(rssi>interval_rssi) interval_rssi=rssi;
+          }
         } else ++rejected;
       }
     }
@@ -217,8 +224,21 @@ int main(int argc,char **argv) {
       }
       awdl_peers_it_free(it);
     }
+    if(extended && now>=next_report) {
+      printf("P3c3 RF progress t=%llus: last-10s-actions=%u peak-RSSI=%d valid-table-entries=%u data-TX=%u TAP-RX=%u\n",
+             (unsigned long long)((now-start)/1000000),interval_actions,interval_rssi,
+             current_valid_peers(&s),dp.tx,dp.rx);
+      fflush(stdout);
+      interval_actions=0;interval_rssi=-128;next_report=now+10000000;
+    }
+    // In a 32ms guarded window the old 20ms action pacing could
+    // preempt queued DNS-SD. Give ready data the first opportunity.
+    if(tap_mode && extended && (data_drain_pending(&dp,&s,now)<0 ||
+       data_read(&dp,&s,now)<0 || data_send(&dp,&s,&ieee,fd,now,&last_send)<0)) {
+      failed=1;break;
+    }
     int clock_available=0;
-    const int mif_window=extended && peer_window(&dp,&s,now,8,0,&clock_available);
+    const int mif_window=extended && peer_window(&dp,&s,now,8,0,0,&clock_available);
     // Align due MIFs when timing is known, but keep bounded bootstrap
     // advertisements to discover new peers and recover from stale timing.
     const int mif=now>=next_mif && (!clock_available || mif_window || now-next_mif>=1050000);
@@ -234,7 +254,7 @@ int main(int argc,char **argv) {
         if(mif_window) ++mif_aligned;else ++mif_bootstrap;
       } else next_psf=now+(uint64_t)s.psf_interval*1024;
     }
-    if(tap_mode && (data_drain_pending(&dp,&s,now)<0 || data_read(&dp,&s,now)<0 ||
+    if(tap_mode && !extended && (data_drain_pending(&dp,&s,now)<0 || data_read(&dp,&s,now)<0 ||
        data_send(&dp,&s,&ieee,fd,now,&last_send)<0)){failed=1;break;}
     struct pollfd w[2]={{fd,POLLIN,0},{dp.fd,POLLIN,0}};
     // A 5ms tick services scheduling and the TAP without busy-looping on a full queue.

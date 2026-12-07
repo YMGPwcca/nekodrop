@@ -4,6 +4,7 @@
 import argparse
 import http.client
 import ipaddress
+import plistlib
 import secrets
 import socket
 import ssl
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 
 # Isolated Python (-I) omits the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from awdl_mdns import GROUP, SERVICE, read_name, airdrop_ptr_count
+from awdl_mdns import GROUP, SERVICE, read_name, airdrop_ptr_count, query
 
 NAME = 'NekoDrop-Linux'
 PORT = 8771
@@ -75,6 +76,8 @@ class DiscoverHandler(BaseHTTPRequestHandler):
     def reply(self, status, body=b''):
         self.send_response(status)
         self.send_header('Content-Length', str(len(body)))
+        if status == 200 and body:
+            self.send_header('Content-Type', 'application/octet-stream')
         self.send_header('Connection', 'close')
         self.end_headers()
         self.close_connection = True
@@ -100,7 +103,9 @@ class DiscoverHandler(BaseHTTPRequestHandler):
         except (OSError, self.server.transfer.RequestBodyError):
             self.reply(400)
             return
-        self.reply(200, self.server.receiver.Handler.identity_plist(self))
+        identity = plistlib.loads(self.server.receiver.Handler.identity_plist(self))
+        identity['StatusCode'] = 100  # Everyone, as in NekoDrop upstream.
+        self.reply(200, plistlib.dumps(identity, fmt=plistlib.FMT_BINARY))
         with self.server.lock:
             self.server.discovered += 1
 
@@ -177,6 +182,7 @@ def run(source, engine, duration=DURATION):
     if len(wire) > 1232 or airdrop_ptr_count(wire) != 1:
         raise RuntimeError('pinned engine generated unexpected DNS-SD response')
     announcements = queries = local_queries = remote_ptr = 0
+    browse_queries = qu_responses = 0
     with tempfile.TemporaryDirectory(prefix='neko-discover-') as keys:
         context = receiver.tls_context(keys)
         with DiscoverServer(source, iface, context, receiver, transfer) as server, \
@@ -202,9 +208,19 @@ def run(source, engine, duration=DURATION):
             print(f'P3c3 DISCOVER ready: {NAME}; HTTPS /Discover only, no file acceptance', flush=True)
             start = time.monotonic()
             next_announcement, last_send = start, start - 1
+            next_browse = start + 3
+            next_report = start + 10
             try:
                 while time.monotonic() - start < duration:
                     now = time.monotonic()
+                    if now >= next_report:
+                        print(f'P3c3 DNS-SD progress t={int(now-start)}s: browse={browse_queries} '
+                              f'local-queries={local_queries} remote-PTR={remote_ptr}', flush=True)
+                        next_report += 10
+                    if now >= next_browse and browse_queries < 5:
+                        send(query(), group)
+                        browse_queries += 1
+                        next_browse = now + 10
                     if now >= next_announcement and announcements < max_announcements:
                         send(wire, group)
                         announcements += 1
@@ -232,7 +248,13 @@ def run(source, engine, duration=DURATION):
                         local_queries += 1
                         now = time.monotonic()
                         if now - last_send >= 0.2 and announcements < max_announcements:
-                            send(wire, (str(addr), 5353, 0, iface) if all(x[2] for x in relevant) else group)
+                            # RFC 6762 QU: send a unicast response as well as
+                            # the multicast announcement, matching upstream.
+                            if any(x[2] for x in relevant) and announcements + 1 < max_announcements:
+                                send(wire, (str(addr), 5353, 0, iface))
+                                announcements += 1
+                                qu_responses += 1
+                            send(wire, group)
                             announcements += 1
                             last_send = now
                 send(service.response(alive=False), group)
@@ -242,14 +264,13 @@ def run(source, engine, duration=DURATION):
             with server.lock:
                 completed, refused, connections = server.discovered, server.refused, server.connections
     print(f'P3c3 DNS-SD announcements={announcements} remote-query-packets={queries} '
-          f'local-service-query-packets={local_queries} remote-airdrop-ptr-packets={remote_ptr}', flush=True)
+          f'local-service-query-packets={local_queries} remote-airdrop-ptr-packets={remote_ptr} '
+          f'browse-queries={browse_queries} QU-replies={qu_responses}', flush=True)
     print(f'P3c3 HTTPS connections={connections} Discover-served={completed} other-posts-refused={refused}', flush=True)
     return 0 if completed else 1
 
 
 def selftest(engine):
-    import plistlib
-    from awdl_mdns import query
     mdns, receiver, transfer = engine
     source = ipaddress.IPv6Address('fe80::1')
     service = mdns.Service(receiver.SERVICE_TYPE, '123456789abc', '123456789abc.local',
@@ -276,11 +297,16 @@ def selftest(engine):
                     try:
                         c.request('POST', path, body)
                         r = c.getresponse()
-                        return r.status, r.read()
+                        content_type = r.getheader('Content-Type')
+                        result = r.status, r.read()
+                        if r.status == 200:
+                            assert content_type == 'application/octet-stream'
+                        return result
                     finally:
                         c.close()
                 code, body = request('/Discover', b'')
                 assert code == 200 and plistlib.loads(body)['ReceiverComputerName'] == NAME
+                assert plistlib.loads(body)['StatusCode'] == 100
                 assert request('/Ask', b'test') == (403, b'')
                 assert request('/Upload', b'test') == (403, b'')
                 assert request('/Discover', b'x' * (MAX_BODY + 1))[0] == 400

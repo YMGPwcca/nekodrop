@@ -5,6 +5,7 @@
 #include "awdl_peer_clock.h"
 #include "ipv6_probe_diag.h"
 #include "pending_mdns.h"
+#include "awdl_rendezvous.h"
 #include "awdl_link_wire.h"
 #include "state.h"
 #include "tx.h"
@@ -136,20 +137,25 @@ static inline unsigned current_valid_peers(struct awdl_state *s) {
   awdl_peers_it_free(it);
   return count;
 }
+static inline int peer_seen_recently(const struct awdl_state *s,const struct awdl_peer *peer,uint64_t now) {
+  return peer && now>=peer->last_update && now-peer->last_update<s->peers.timeout;
+}
 static inline int peer_fresh(const struct awdl_state *s,const struct awdl_peer *peer,uint64_t now) {
-  return peer && peer->is_valid && now>=peer->last_update && now-peer->last_update<s->peers.timeout;
+  return peer_seen_recently(s,peer,now) && peer->is_valid;
 }
 /* Independent peer phase, keyed by the actual transmitter. The old OWL
  * offset field is never populated in the pinned RX implementation. */
 static inline int peer_window(struct data_probe *d,struct awdl_state *s,uint64_t now,
-                              unsigned guard,int common_only,int *available) {
+                              unsigned guard,int common_only,int require_valid,int *available) {
   int found=0;
   const unsigned ch=awdl_chan_num(s->channel.current,s->channel.enc);
   struct awdl_peer *peer=NULL;
   awdl_peers_it_t it=awdl_peers_it_new(s->peers.peers);
   if(available) *available=0;
   while(awdl_peers_it_next(it,&peer)==PEERS_OK) {
-    if(!peer_fresh(s,peer,now)) continue;
+    // Accepted PSF timing is enough to schedule a discovery MIF, but
+    // never enough to authorize ordinary data TX or delivery.
+    if(!peer_seen_recently(s,peer,now) || (require_valid && !peer->is_valid)) continue;
     const struct neko_peer_clock *c=neko_clock_find(&d->clocks,peer->addr.ether_addr_octet,now);
     if(!c) continue;
     if(available) *available=1;
@@ -181,11 +187,10 @@ static inline int data_send(struct data_probe *d,struct awdl_state *s,
     struct ether_addr dst;memcpy(dst.ether_addr_octet,e->frame,6);
     if (e->frame[0]&1) {
       if(d->timed) {
-        // A fixed-channel discovery experiment: DNS-SD can use any
-        // advertised peer availability window, including ch6 slot 8.
-        // Other multicast retains the common AWDL slots (0 and 10).
-        const int mdns=mdns_candidate(e->frame,e->len,d->local_ip);
-        if(!peer_window(d,s,now,AWDL_MULTICAST_GUARD_TU,!mdns,NULL)) continue;
+        // DNS-SD and necessary local neighbor discovery use the same
+        // bounded peer rendezvous windows. Other multicast retains 0/10.
+        const int discovery=neko_discovery_multicast(e->frame,e->len,d->local_ip);
+        if(!peer_window(d,s,now,AWDL_MULTICAST_GUARD_TU,!discovery,1,NULL)) continue;
       } else if (!awdl_is_multicast_eaw(s,now) || awdl_can_send_in(s,now,AWDL_MULTICAST_GUARD_TU)!=0) continue;
     } else {
       struct awdl_peer *peer=NULL;
