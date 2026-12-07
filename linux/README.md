@@ -1407,3 +1407,60 @@ interface combination checks. The native RX gate already supports
 6, 44 and 149. Actual Rust compilation, GO startup and interoperability
 require local target validation. Application helper, BLE v3,
 namespace isolation and cleanup policy are otherwise unchanged.
+
+### P5a: count own-device frames at the Intel transport RX tracepoint
+
+P4c5 builds and all eight tests passed on the operator's host.
+Channel 6 and 149 were eligible; 44 was No IR and remains blocked.
+The phone's own wonder0 capture showed its actual AWDL transmitter
+is mosey0/wondertap0, not the wonder0 transport address. Three
+outbound MIFs announced 16/16 slots on 149; their TX radiotap only
+contained rate, not measured RF frequency. With matching target
+and GO 149, a simultaneous phone capture counted 225 local TX and
+zero NekoDrop frames; P4 received zero target frames. A tcpdump on
+nekomon0 independently saw no target. The subsequent radio-only
+trace confirmed driver add/assign/change/unassign/remove of the
+5745 MHz GO context, 41 sampled STA checks, 1127 TX submissions and
+statuses and zero target RX. These do not establish over-air TX
+or firmware airtime. STA stayed on 5805 MHz/80 MHz throughout.
+
+The AX210 reports Intel firmware RX tracepoints and module BTF.
+P5a adds a bounded, opt-in diagnostic using the existing
+iwlwifi:iwlwifi_dev_rx tracepoint. See Linux
+drivers/net/wireless/intel/iwlwifi/iwl-devtrace.h and
+iwl-devtrace-iwlwifi.h: hdr_offset is relative to the command
+header after the initial four-byte length field. The probe obtains
+the actual fixed field offsets from the running kernel tracepoint
+format, requires the expected field widths and dynamic locations,
+and validates the interpretation against frames from the currently
+associated AP before starting the existing radio-only trial.
+It counts selected PCI-device events, MPDUs, AP transmitter frames,
+and the operator-selected phone's transmitter frames and AWDL
+classification. It reads no higher-layer payload. No PCAP, packet
+export, trace ring recording, map pins or tracefs enable changes.
+The eBPF link and maps are owned by this process and closed in
+finally (and by the kernel on process exit). Instrumentation adds
+some CPU overhead; abort on unsupported layout or failed positive
+control. No scan, retune, regdomain override, driver reload or
+firmware configuration changes are requested.
+
+Prerequisites: Python 3, clang supporting bpfel, libbpf.so.1,
+existing compiled P4c5 example, tracepoint availability and root
+BPF permissions. Do not install anything or mount debugfs/bpffs
+automatically. The probe first runs a benign gateway ping on the
+existing STA. No GO is created if the positive control fails.
+Run as a normal user from repository root:
+
+    python3 -B linux/iwl_rx_probe.py --self-test
+    sudo -v
+    peer_mac=$(adb shell -n 'su -c "cat /sys/class/net/mosey0/address"' | tr -d '\r\n')
+    sudo python3 -B linux/iwl_rx_probe.py --bdf 0000:c0:00.0 --sta wlan18 --target "$peer_mac" --awdl-channel 149
+
+Use bash for the shell variable assignment. Keep the user's phone
+in Send; check its target MAC remains unchanged. No Rust rebuild
+is needed. A target at the Intel tracepoint but not the monitor
+localizes the loss after the tracepoint; a zero target with a
+positive AP control does not distinguish RF transmission failure
+from firmware filtering or unobserved receive paths. This is a
+diagnostic, not a driver fix. No hardware or kernel verifier test
+has yet been performed for the new probe.
