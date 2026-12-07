@@ -7,6 +7,10 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <memory>
+namespace neko::vfio { class Session; }
+#endif
 
 struct RegOp {
   uint32_t offset;
@@ -23,6 +27,10 @@ public:
 
   /* Opens the one card bound to the proxy. `error` says why not. */
   bool open(std::string &error);
+#ifdef __linux__
+  bool open_bdf(const std::string &bdf, std::string &error);
+  bool close_linux() noexcept;
+#endif
   bool is_open() const { return _handle != nullptr; }
 
   uint16_t vendor() const { return _vendor; }
@@ -46,6 +54,10 @@ public:
   bool failed() const { return _failed; }
 
 private:
+#ifdef __linux__
+  friend class DmaPool;
+  std::shared_ptr<neko::vfio::Session> _linux_session;
+#endif
   void *_handle = nullptr;
   uint16_t _vendor = 0, _device = 0, _subsystem = 0, _subsystem_vendor = 0;
   uint32_t _bar_len = 0;

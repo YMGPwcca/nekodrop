@@ -70,3 +70,34 @@ refuses any device not already bound to vfio-pci and does not bind drivers.
 No no-IOMMU fallback, unsafe VFIO options, bus reset, or permanent driver
 override is permitted. If the legacy API is unavailable, stop and evaluate
 iommufd/cdev instead. Real hardware success and restoration are still untested.
+
+## P1b: RegProxy and DmaPool adapters
+
+The Linux target now builds the existing upstream RegProxy and DmaPool APIs
+against a shared VFIO session. RegProxy requires an explicit BDF and rejects
+all register writes and nonempty close-ops; firmware startup is not enabled.
+DmaPool uses an IOMMU-contiguous IOVA arena rather than host physical page
+numbers. Allocations are aligned, zeroed and bounded, with multi-page
+reservations and a 64 MiB cap. Growth is unsupported; trim seals the arena
+and keeps the mapping pinned until the device is closed. The existing Windows
+implementation is unchanged. The complete Intel radio is not linked yet.
+
+After building and passing all four offline tests, use the same local-console
+helper with the new probe (temporarily disconnects Wi-Fi):
+
+    sudo bash linux/vfio-smoke.sh --accept-wifi-disconnect 0000:c0:00.0 ./build-linux-p0/neko_vfio_adapter_probe
+
+This exercises the actual adapter APIs, checks the subsystem ID, maps 32 MiB,
+allocates multi-page ring-shaped buffers and 2048 pages, then closes the device
+before releasing DMA memory. It tests CPU access and mapping only, not actual
+device DMA or firmware. If mapping fails due to memlock, report the error;
+do not disable IOMMU or use unsafe VFIO options.
+
+For subsequent AX210 firmware bring-up, prepare the exact API 68 ucode and PNVM
+from the pinned ForbiddenItlwm dependency (no system firmware changes):
+
+    bash linux/prepare-ax210-firmware.sh
+
+The script checks both Git blob IDs and refuses to overwrite mismatching files.
+The files are stored only under the build directory by default. It requires
+curl and git; it has not downloaded or loaded firmware on any test device yet.

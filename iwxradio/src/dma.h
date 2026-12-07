@@ -21,13 +21,17 @@
 #include <string>
 #include <vector>
 
-#ifndef NEKO_KERNEL
+#ifdef __linux__
+#include <memory>
+class RegProxy;
+namespace neko::vfio { class Session; class IovaArena; }
+#elif !defined(NEKO_KERNEL)
 #include "dma_runs.h"
 #endif
 
 struct DmaBuf {
   uint8_t *va = nullptr;
-  uint64_t pa = 0;
+  uint64_t pa = 0; // Device-visible DMA address (IOVA on Linux).
   size_t size = 0;
   explicit operator bool() const { return va != nullptr; }
 };
@@ -40,6 +44,9 @@ public:
   DmaPool &operator=(const DmaPool &) = delete;
 
   static constexpr size_t kPageBytes = 4096;
+#ifdef __linux__
+  bool attach(RegProxy &proxy, std::string &error);
+#endif
 
   /* Locks up to `pages` 4 KiB pages; fails below `min_pages`. */
   bool init(size_t pages, size_t min_pages, std::string &error);
@@ -66,10 +73,20 @@ public:
   size_t longest_run() const;
   /* How many disjoint runs of `n` adjacent frames there are. */
   size_t runs_of(size_t n) const;
+#ifdef __linux__
+  size_t pages_locked() const;
+  size_t pages_used() const;
+#else
   size_t pages_locked() const { return _frames.size(); }
   size_t pages_used() const { return _used_pages; }
+#endif
 
 private:
+#ifdef __linux__
+  bool ready() const;
+  std::shared_ptr<neko::vfio::Session> _linux_session;
+  std::shared_ptr<neko::vfio::IovaArena> _arena;
+#else
   DmaBuf page_at(size_t index);
 
   uint8_t *_view = nullptr;
@@ -82,6 +99,7 @@ private:
   size_t _part = SIZE_MAX;       /* page being packed with small buffers */
   size_t _part_used = 0;
   size_t _used_pages = 0;
+#endif
 };
 
 bool enable_lock_memory_privilege();
