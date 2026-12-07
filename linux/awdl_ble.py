@@ -15,14 +15,17 @@ PROPS = 'org.freedesktop.DBus.Properties'
 PATH = '/org/nekodrop/AirDropBeacon'
 COMPANY = 0x004c
 SECONDS = 55
+INTERVAL_MS = 100
 
 
-def payload(random_bytes=None):
-    # Same anonymous Everyone wake advertisement as upstream installer.
-    hashes = secrets.token_bytes(8) if random_bytes is None else random_bytes
-    if len(hashes) != 8:
-        raise ValueError('expected eight random bytes')
-    return b'\x05\x12' + bytes(8) + b'\x01' + hashes + b'\x00'
+def payload(tag=None):
+    # Pinned Owly 0.5.0 BLE-2/BLE-3/BLE-5: current v3, a random
+    # three-byte tag, and zero contact hashes for Everyone-mode tests.
+    # A random hash is not the same thing as an anonymous zero hash.
+    tag = secrets.token_bytes(3) if tag is None else tag
+    if len(tag) != 3:
+        raise ValueError('expected a three-byte advertisement tag')
+    return b'\x05\x12\x40' + tag + bytes(4) + b'\x03' + bytes(9)
 
 
 def adapter_path(name):
@@ -67,9 +70,12 @@ def run(name, check=False):
             if interface != ADV_IFACE:
                 raise dbus.exceptions.DBusException('unknown interface',
                                                     name='org.freedesktop.DBus.Error.InvalidArgs')
-            return {'Type': dbus.String('broadcast'),
+            return {'Type': dbus.String('peripheral'),
                     'ManufacturerData': dbus.Dictionary({dbus.UInt16(COMPANY):
                                                           dbus.Array(raw, signature='y')}, signature='qv'),
+                    'Includes': dbus.Array([], signature='s'),
+                    'MinInterval': dbus.UInt32(INTERVAL_MS),
+                    'MaxInterval': dbus.UInt32(INTERVAL_MS),
                     'Timeout': dbus.UInt16(SECONDS)}
 
         @dbus.service.method(ADV_IFACE, in_signature='', out_signature='')
@@ -88,7 +94,8 @@ def run(name, check=False):
         nonlocal registered, result
         registered = True
         result = 0
-        print(f'P3c3 BLE beacon registered on {name} (anonymous, {SECONDS}s max)', flush=True)
+        print(f'P3c3 BLE beacon registered on {name} (v3, zero contact hashes, '
+              f'connectable, requested interval={INTERVAL_MS}ms, {SECONDS}s max)', flush=True)
         GLib.timeout_add_seconds(SECONDS, done)
 
     def failed(error):
@@ -120,9 +127,19 @@ def run(name, check=False):
 
 
 def selftest():
-    raw = payload(bytes(range(8)))
-    assert raw == b'\x05\x12' + bytes(8) + b'\x01' + bytes(range(8)) + b'\x00'
+    raw = payload(b'\xa1\xb2\xc3')
+    # Golden vector from pinned Owly proto/ble.rs anonymous_advert_layout.
+    assert raw == bytes.fromhex('051240a1b2c30000000003000000000000000000')
     assert len(raw) == 20 and len(raw) + 4 <= 31
+    assert raw[11:19] == bytes(8)
+    assert INTERVAL_MS == 100
+    for invalid in (b'', bytes(2), bytes(4), bytes(8)):
+        try:
+            payload(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('invalid tag accepted')
     assert adapter_path('hci0') == '/org/bluez/hci0'
     good = {adapter_path('hci0'): {ADAPTER: {'Powered': True}, MANAGER: {'SupportedInstances': 1}}}
     assert check_adapter(good, 'hci0') == adapter_path('hci0')

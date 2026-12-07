@@ -1317,3 +1317,38 @@ separate same-channel comparison if switching the STA manually is
 acceptable; the trial never switches it itself.
 The additional Rust classification fixture and hardware behavior
 still need target validation.
+
+### P4c4: align the bounded BLE wake helper with Owly 0.5.0
+
+At 73fa943 the repeated native trials retained Wi-Fi continuity and
+packet-socket TX status but yielded zero parsed remote AWDL data or
+HTTPS discovery. On the operator's Samsung, wonder0 was confirmed
+to expose IEEE802_11_RADIO (type 803). A filtered capture was empty,
+and in Receive mode the interface disappeared while capturing.
+These observations do not establish over-air delivery or failure:
+the interface can be recreated and is not an independent calibrated
+monitor. A receiver-to-receiver trial is not expected to prove
+HTTPS /Discover.
+
+The original Python BLE helper emitted v1, a non-connectable
+broadcast, unspecified advertising interval and random contact hashes.
+Pinned Owly 0.5.0 docs/SPEC.md BLE-2/BLE-3/BLE-5 and
+crates/owly-airdrop/src/proto/ble.rs specify v3 with a random
+three-byte tag, zero contact hashes for anonymous Everyone-mode
+tests, and a connectable advertisement at 100 ms. Align the private
+helper with this upstream recommendation. This is a protocol
+correction, not proof of a Samsung interoperability fix. The
+requested advertising interval is not an RF measurement. Do not
+change Bluetooth controller settings or register a GATT service.
+The advertisement remains explicitly opt-in and bounded to 55 s.
+
+    python3 -B linux/awdl_ble.py --self-test
+
+No Rust rebuild is needed when the existing 73fa943 binary is
+present; it loads the Python helper from the repository at runtime.
+Repeat the previous --discover --ble-beacon --strict-rx-channel
+command with a current own-device MAC only if available. Start with
+the phone in Receive/Everyone to compare wake behavior, then Send
+to test /Discover. If the firmware destroys wonder0, mark capture
+as interrupted rather than zero RF reception. A real Apple device
+or independent monitor remains the decisive positive control.
