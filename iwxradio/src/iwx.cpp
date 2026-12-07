@@ -28,6 +28,7 @@
 #ifdef __linux__
 #include "linux_radio_probe.h"
 #include "linux_tx_probe.h"
+#include "awdl_discovery_policy.h"
 #include "crypto.h"
 #endif
 
@@ -1576,6 +1577,12 @@ bool IwxDevice::prepare_linux(const std::string &bdf, const std::string &firmwar
   }
   _opt = Options{};
   _opt.firmware_dir = firmware_dir;
+  if (mode == LinuxProbeMode::AwdlLink) {
+    const auto ch = neko_channel(std::getenv("NEKO_AWDL_CHANNEL"));
+    const auto coex = neko_bt_coex(std::getenv("NEKO_BT_COEX"));
+    if (!ch || !coex) { error = "invalid AWDL channel or Bluetooth coexistence mode"; return false; }
+    _opt.bt_coex = coex;
+  }
   if (!_proxy.open_bdf(bdf, error)) return false;
   const auto prepare = [&]() -> bool {
     if (!identify(error)) return false;

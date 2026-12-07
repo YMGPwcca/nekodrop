@@ -585,3 +585,41 @@ policy and pipe fixture passed C/C++ Release and ASan/UBSan locally.
 BlueZ D-Bus and full integrated build remain untested in the container.
 The phone must still make a remote /Discover request for the application
 test to pass. Existing VFIO FLR and namespace cleanup protections apply.
+
+### P3c3a: coexistence and fixed-channel discovery comparison
+
+At 945c249, all 14 Linux and 9 OWL tests plus the actual pinned engine
+loopback test passed. BlueZ successfully registered and stopped its
+advertisement. Over the 60-second trial, 325 actions were parsed, 34
+IPv6 frames were submitted (26 mDNS), 11 inbound mDNS packets reached
+TAP, and 661/661 firmware TX completions succeeded. There were eight
+remote DNS query packets, none for our AirDrop service, and no HTTPS
+connections. Four deferred mDNS frames were released and three expired.
+Peer identity and receipt of our announcements remain unconfirmed.
+
+The upstream Intel INIT code notes that Wi-Fi-first Bluetooth
+coexistence mode 3 can starve BLE on some cards; mode 1 helped an AX200.
+The launcher now allows --bt-coex 1, 2 or 3 and still defaults to 3.
+Use mode 1 for the next controlled comparison. Radio/OWL count
+advertised peer channel slots and whether multicast TX had a currently
+valid peer with an overlapping channel schedule. These are aggregate
+observations, not a claim that a peer actually received the frame.
+
+    sudo python3 linux/run-awdl.py --bdf 0000:c0:00.0 --rssi-threshold -85 --discover-probe --ble-beacon --bt-coex 1
+
+An explicit --channel 44 or --channel 149 may also be tried in
+discovery mode. Each is a separate fixed 20 MHz session; no live
+cross-band switching. The firmware must report VALID and ACTIVE.
+If the requested valid 5 GHz channel is passive, request a bounded
+passive UMAC scan and process only the firmware's own regulatory
+notifications. Do not override the country or assume a received beacon
+authorizes transmission. If firmware still reports passive, refuse
+AWDL TX and restore iwlwifi. Later regulatory notices are honored
+during the session. No fallback to a different channel is hidden.
+
+The original channel 6 remains the default. The 5 GHz path is
+experimental and its scan/init behavior has not been hardware-tested.
+Both Intel and OWL need rebuilding; expect 15 Linux and 9 OWL tests.
+The new standalone selection/regulatory policy fixture passed C/C++
+Release and ASan/UBSan locally. Full builds, passive scanning and
+over-air behavior remain to be verified on the operator's AX210.

@@ -8,6 +8,7 @@
 #include "rx_diagnostics.h"
 #include "rssi_policy.h"
 #include "data_probe.h"
+#include "awdl_discovery_policy.h"
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
@@ -103,8 +104,8 @@ static int make_mac(struct ether_addr *mac) {
   mac->ether_addr_octet[0]=(uint8_t)((mac->ether_addr_octet[0]|2)&~1);
   return 0;
 }
-static int hello(int fd) {
-  const uint64_t end=clock_time_us()+15000000;
+static int hello(int fd,unsigned ch) {
+  const uint64_t end=clock_time_us()+19000000;
   struct neko_link_packet p;
   while (clock_time_us()<end) {
     const int r=neko_link_recv(fd,&p);
@@ -113,7 +114,7 @@ static int hello(int fd) {
       struct radio_link_hello h;
       if (p.header.type!=RADIO_LINK_HELLO || p.header.length!=sizeof(h)) return -1;
       memcpy(&h,p.payload,sizeof(h));
-      return h.version==RADIO_LINK_VERSION && h.channel==6 && h.width_mhz==20 &&
+      return h.version==RADIO_LINK_VERSION && h.channel==ch && h.width_mhz==20 &&
              !h.reserved[0] && !h.reserved[1] ? 0 : -1;
     }
     struct pollfd w={fd,POLLIN,0};
@@ -138,7 +139,10 @@ int main(int argc,char **argv) {
     fprintf(stderr,"Run the unprivileged OWL probe via linux/run-awdl.py\n");return 2;
   }
   const int fd=(int)num;
-  if (hello(fd)<0) {fprintf(stderr,"OWL radio HELLO missing or incompatible\n");return 1;}
+  const uint8_t ch=(uint8_t)neko_channel(getenv("NEKO_AWDL_CHANNEL"));
+  if (!ch || (ch!=6 && !neko_long_discovery()) || hello(fd,ch)<0) {
+    fprintf(stderr,"OWL radio HELLO missing or incompatible channel\n");return 1;
+  }
   struct ether_addr self;
   struct data_probe dp;
   const int tap_mode=data_probe_init(&dp,&self);
@@ -147,7 +151,6 @@ int main(int argc,char **argv) {
   const struct neko_session_limits limits=neko_limits(extended);
   if(extended && !tap_mode){fprintf(stderr,"Extended discovery requires TAP\n");return 1;}
   const struct ether_addr filter=AWDL_BSSID;
-  const uint8_t ch=6;
   if ((!tap_mode && make_mac(&self)<0) ||
       neko_link_send(fd,RADIO_LINK_SET_BSSID_FILTER,filter.ether_addr_octet,6)!=1 ||
       neko_link_send(fd,RADIO_LINK_SET_ADDRESS,self.ether_addr_octet,6)!=1 ||
@@ -157,13 +160,20 @@ int main(int argc,char **argv) {
   struct awdl_state s;struct ieee80211_state ieee;
   unsigned valid=0,parsed=0,sent=0,rejected=0;
   init(&s,&ieee,&self,&valid);
+  struct awdl_chan selected=CHAN_OPCLASS_6;
+  selected.opclass.chan_num=ch;
+  selected.opclass.opclass=(uint8_t)neko_opclass(ch);
+  s.channel.master=selected;
+  s.channel.current=selected;
+  awdl_chanseq_init_static(s.channel.sequence,&selected);
   s.rssi_threshold=threshold; // Do not disable the RSSI filter.
   struct rx_diagnostics d;rx_diag_init(&d);
   s.tlv_cb=observe_tlv;s.tlv_cb_data=&d;
   uint64_t start=clock_time_us(),next_psf=start,next_mif=start+55000,next_elect=start+1000000;
   uint64_t last_send=0;
   int failed=0;
-  printf("OWL connected (unprivileged, channel 6); %us AWDL PSF/MIF exchange; RSSI threshold=%d dBm\n",limits.seconds,(int)threshold);fflush(stdout);
+  unsigned schedule_samples=0,slot6=0,slot44=0,slot149=0,slot_other=0;
+  printf("OWL connected (unprivileged, channel %u); %us AWDL PSF/MIF exchange; RSSI threshold=%d dBm\n",(unsigned)ch,limits.seconds,(int)threshold);fflush(stdout);
   while (clock_time_us()-start<(uint64_t)limits.seconds*1000000) {
     struct neko_link_packet p;
     for (unsigned i=0;i<64;++i) {
@@ -181,6 +191,20 @@ int main(int argc,char **argv) {
     if (now>=next_elect) {
       awdl_peers_remove(s.peers.peers,now>s.peers.timeout?now-s.peers.timeout:0,NULL,NULL);
       awdl_election_run(&s.election,&s.peers);next_elect=now+1000000;
+      struct awdl_peer *peer=NULL;
+      awdl_peers_it_t it=awdl_peers_it_new(s.peers.peers);
+      while(awdl_peers_it_next(it,&peer)==PEERS_OK) {
+        if(!peer || !peer->is_valid) continue;
+        ++schedule_samples;
+        for(unsigned i=0;i<AWDL_CHANSEQ_LENGTH;++i) {
+          const uint8_t c=awdl_chan_num(peer->sequence[i],s.channel.enc);
+          if(c==6) ++slot6;
+          else if(c==44) ++slot44;
+          else if(c==149) ++slot149;
+          else ++slot_other;
+        }
+      }
+      awdl_peers_it_free(it);
     }
     if (now-last_send>=20000 && (now>=next_psf || now>=next_mif)) {
       const int mif=now>=next_mif;
@@ -203,6 +227,8 @@ int main(int argc,char **argv) {
   printf("OWL RSSI filter: threshold=%d dBm grace=%d dB; action version expected=0x%02x\n",
          (int)s.rssi_threshold,(int)s.rssi_grace,(unsigned)AWDL_VERSION_COMPAT);
   rx_diag_print(&d,stdout);
+  printf("P3c3 observed peer schedule samples=%u slots: ch6=%u ch44=%u ch149=%u other/off=%u\n",
+         schedule_samples,slot6,slot44,slot149,slot_other);
   if (valid && parsed) puts("P3c1 OWL peer discovery PASS");
   else puts("P3c1 OWL peer not confirmed (no nearby AWDL peer or incompatible channel/parser)");
   if(tap_mode) {
@@ -211,6 +237,8 @@ int main(int argc,char **argv) {
     printf("P3c2 peer gate: missing=%u unvalidated=%u peak-valid=%u final-valid=%u host-source-mismatch=%u\n",
            dp.missing,dp.unvalidated,dp.peak_valid,current_valid_peers(&s),dp.wrong_source);
     neko_ip_print("host TX kinds",dp.host_kind);
+    printf("P3c3 multicast TX schedule overlap: with-valid-peer=%u without-known-overlap=%u\n",
+           dp.multicast_overlap,dp.multicast_no_overlap);
     neko_ip_print("AWDL TX kinds",dp.tx_kind);
     neko_ip_print("AWDL RX kinds",dp.rx_kind);
     neko_ip_print("immediate peer-gate drop kinds",dp.drop_kind);

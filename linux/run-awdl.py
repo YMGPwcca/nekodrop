@@ -29,7 +29,13 @@ def main():
     p.add_argument("--ble-beacon", action="store_true",
                    help="opt in to a temporary anonymous BlueZ wake advertisement")
     p.add_argument("--ble-adapter", default="hci0", help="existing powered LE adapter")
+    p.add_argument("--channel", type=int, choices=(6, 44, 149), default=6,
+                   help="fixed AWDL channel; 5 GHz only with firmware ACTIVE authorization")
+    p.add_argument("--bt-coex", type=int, choices=(1, 2, 3), default=3,
+                   help="Intel Bluetooth coexistence: 1 network, 2 Bluetooth first, 3 Wi-Fi first")
     args = p.parse_args()
+    if args.channel != 6 and not args.discover_probe:
+        p.error('5 GHz channel selection requires --discover-probe')
     if args.ble_beacon and not args.discover_probe:
         p.error("--ble-beacon requires --discover-probe")
     if not re.fullmatch(r"hci[0-9]{1,3}", args.ble_adapter):
@@ -98,13 +104,15 @@ def main():
             env=dict(os.environ, NEKO_RADIO_FD=str(a.fileno()),
                      NEKO_AWDL_DATA="1" if tap else "0",
                      NEKO_AWDL_LONG_DISCOVERY="1" if args.discover_probe else "0",
-                     NEKO_READY_FD=str(ready_w)))
+                     NEKO_READY_FD=str(ready_w), NEKO_AWDL_CHANNEL=str(args.channel),
+                     NEKO_BT_COEX=str(args.bt_coex)))
         a.close()
         if ready_w >= 0:
             os.close(ready_w)
             ready_w = -1
         owl_env = {"PATH": os.defpath, "LANG": "C", "NEKO_RADIO_FD": str(b.fileno()),
-                   "NEKO_AWDL_LONG_DISCOVERY": "1" if args.discover_probe else "0"}
+                   "NEKO_AWDL_LONG_DISCOVERY": "1" if args.discover_probe else "0",
+                   "NEKO_AWDL_CHANNEL": str(args.channel)}
         fds = (b.fileno(),)
         if tap:
             fds += (tap.fd,)

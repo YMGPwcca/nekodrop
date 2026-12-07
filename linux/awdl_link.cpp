@@ -8,6 +8,7 @@
 #include "awdl_action_policy.h"
 #include "awdl_ipv6.h"
 #include "awdl_session.h"
+#include "awdl_discovery_policy.h"
 #include <climits>
 #include <cstdlib>
 
@@ -25,6 +26,11 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
   const bool data_mode=mode && std::string_view(mode)=="1";
   const bool extended=neko_long_discovery();
   const auto limits=neko_limits(extended);
+  const unsigned requested=neko_channel(std::getenv("NEKO_AWDL_CHANNEL"));
+  if (!requested || (requested!=6 && !extended)) {
+    error="5 GHz discovery is opt-in and requires extended discovery mode";return false;
+  }
+  const uint8_t ch=static_cast<uint8_t>(requested);
   int ready_fd=-1;
   if (extended) {
     const char *value=std::getenv("NEKO_READY_FD");
@@ -45,26 +51,57 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     error="AWDL socketpair must be created by the privileged supervisor"; return false;
   }
   static_assert(IWX_NVM_CHANNEL_VALID==1 && IWX_NVM_CHANNEL_ACTIVE==8);
-  auto radio_ok=[&] {
+  auto hardware_ok=[&] {
     check_health();
     const auto gp=rd(IWX_CSR_GP_CNTRL);
     return healthy() && _lar_enabled && !_current_mcc.empty() &&
-           link::allowed_channel(channel_flags(link::channel)) &&
            gp!=UINT32_MAX && (gp&IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
   };
-  if (!radio_ok() || _tx_stats.submitted) {
-    error="AWDL channel 6 is not permitted or firmware unhealthy"; return false;
+  auto radio_ok=[&] {
+    return hardware_ok() && neko_channel_active(channel_flags(ch));
+  };
+  if (!hardware_ok() || _tx_stats.submitted || !neko_channel_valid(channel_flags(ch))) {
+    error="AWDL requested channel is invalid or firmware unhealthy"; return false;
+  }
+  if (!neko_channel_active(channel_flags(ch)) && ch!=6) {
+    // Request only a passive firmware scan. Accept only the firmware's own
+    // regulatory notices; never request a country or promote passive flags.
+    std::vector<uint8_t> scan;
+    for (uint8_t c : {uint8_t(1),uint8_t(6),uint8_t(11),uint8_t(36),uint8_t(40),
+                      uint8_t(44),uint8_t(48),uint8_t(149),uint8_t(153),uint8_t(157),uint8_t(161)})
+      if (neko_channel_valid(channel_flags(c))) scan.push_back(c);
+    _log("P3c3 channel "+std::to_string(ch)+" passive; requesting firmware passive regulatory scan");
+    if (scan.empty() || !umac_scan(scan.data(),scan.size(),nullptr,0,hw_address().data())) {
+      error="passive regulatory scan could not start; no AWDL TX";return false;
+    }
+    const uint64_t deadline=now_us()+5000000;
+    while (now_us()<deadline && hardware_ok() && scan_running()) {
+      poll();delay_us(1000);
+    }
+    if (!hardware_ok() || scan_running() || !scan_succeeded()) {
+      if (healthy() && scan_running()) scan_abort();
+      error="passive regulatory scan did not complete; no AWDL TX";return false;
+    }
+    const uint64_t notices=now_us()+500000;
+    while (now_us()<notices && hardware_ok()) {
+      poll();answer_country_notice(nullptr);delay_us(1000);
+    }
+    _log("P3c3 regulatory scan result: domain="+current_country()+
+         " channel="+std::to_string(ch)+" flags="+std::to_string(channel_flags(ch)));
+  }
+  if (!radio_ok()) {
+    error="requested AWDL channel remains passive or unavailable; no AWDL TX";return false;
   }
   link::Mac initial{};
   if (!crypto::random_bytes(initial.data(),initial.size())) {
     error="listener address RNG failed"; return false;
   }
   initial[0]=static_cast<uint8_t>((initial[0]|2)&~1);
-  if (!start_monitor(link::channel,20,initial.data()) ||
+  if (!start_monitor(ch,20,initial.data()) ||
       !_phy_added || !_mac_added || !_binding_added || !_sta_added || !_queue_enabled) {
     error="AWDL listener initialization failed"; return false;
   }
-  radio_link_hello hello{RADIO_LINK_VERSION,link::channel,20,{0,0}};
+  radio_link_hello hello{RADIO_LINK_VERSION,ch,20,{0,0}};
   if (neko_link_send(fd,RADIO_LINK_HELLO,&hello,sizeof(hello))!=1) {
     error="AWDL HELLO send failed"; return false;
   }
@@ -76,8 +113,8 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     bool io_error=false;
   };
   auto state=std::make_shared<LinkState>();
-  set_rx_handler([state,fd,data_mode](const RxFrame &f) {
-    if (!state->ready || f.channel!=link::channel || !f.data || f.len<40) return;
+  set_rx_handler([state,fd,data_mode,ch](const RxFrame &f) {
+    if (!state->ready || f.channel!=ch || !f.data || f.len<40) return;
     const size_t len=awdl::strip_valid_fcs(f.data,f.len);
     const bool is_data=data_mode && neko_awdl_ipv6(f.data,len,state->address.data(),0);
     if ((!is_data && !link::action({f.data,len})) ||
@@ -109,6 +146,10 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
         error="AWDL control handshake timeout"; return false;
       }
       bool busy=poll()>0;
+      // Honor later firmware regulatory notices before accepting more TX.
+      if (answer_country_notice(nullptr) && !radio_ok()) {
+        error="firmware withdrew AWDL channel authorization";return false;
+      }
       for (unsigned i=0;i<32;++i) {
         const int r=neko_link_recv(fd,&p);
         if (r==0) break;
@@ -128,8 +169,8 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
             }
             std::copy(data.begin(),data.end(),state->address.begin()); state->addr=true; break;
           case RADIO_LINK_SET_CHANNEL:
-            if (data.size()!=1 || data[0]!=link::channel) {
-              error="AWDL initial probe is fixed to channel 6"; return false;
+            if (data.size()!=1 || data[0]!=ch) {
+              error="AWDL probe cannot retune during the fixed-channel session"; return false;
             }
             state->ch=true; break;
           case RADIO_LINK_TX: {

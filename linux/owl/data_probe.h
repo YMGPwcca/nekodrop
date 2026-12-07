@@ -24,6 +24,7 @@ struct data_probe {
   struct mdns_pending pending;
   unsigned host_tx,tx,rx,invalid,expired,rx_unknown,tx_limit;
   unsigned missing,unvalidated,wrong_source,peak_valid;
+  unsigned multicast_overlap,multicast_no_overlap;
   uint8_t local_ip[16];
   unsigned host_kind[NEKO_IP_KINDS],tx_kind[NEKO_IP_KINDS],
            rx_kind[NEKO_IP_KINDS],tap_kind[NEKO_IP_KINDS],drop_kind[NEKO_IP_KINDS];
@@ -132,6 +133,17 @@ static inline unsigned current_valid_peers(struct awdl_state *s) {
   awdl_peers_it_free(it);
   return count;
 }
+/* Observe the actual peer schedules without assuming local multicast TX
+ * success means a peer was listening. No transmission-policy relaxation. */
+static inline int peer_overlap(struct awdl_state *s,uint64_t now) {
+  int found=0;
+  struct awdl_peer *peer=NULL;
+  awdl_peers_it_t it=awdl_peers_it_new(s->peers.peers);
+  while(awdl_peers_it_next(it,&peer)==PEERS_OK) {
+    if(peer && peer->is_valid && awdl_same_channel_as_peer(s,now,peer)) {found=1;break;}
+  }
+  awdl_peers_it_free(it);return found;
+}
 /* OWL scheduling is reused, but this initial probe has one fixed channel,
  * bounded queues, small MTU and no aggregate data RX. */
 static inline int data_send(struct data_probe *d,struct awdl_state *s,
@@ -160,6 +172,10 @@ static inline int data_send(struct data_probe *d,struct awdl_state *s,
     const int sent=neko_link_send(radio,RADIO_LINK_TX,frame,(size_t)n);
     if (sent<0) return -1;
     if (!sent) return 0; /* retain queued Ethernet frame on socket backpressure */
+    if (e->frame[0]&1) {
+      if(peer_overlap(s,now)) ++d->multicast_overlap;
+      else ++d->multicast_no_overlap;
+    }
     neko_ip_count(d->tx_kind,e->frame,e->len);
     e->len=0;++d->tx;*last=now;return 0;
   }
