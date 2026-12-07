@@ -15,6 +15,8 @@ import time
 import uuid
 import warnings
 
+from sta_guard import inspect_kernel, restore_wifi
+
 NAME = 'nekosta0'
 
 
@@ -105,8 +107,9 @@ def reachable(iface, addr):
 
 
 class StaSession:
-    def __init__(self, bdf, country):
+    def __init__(self, bdf, country, awdl_channel=6):
         self.bdf, self.country = bdf, country
+        self.awdl_channel = awdl_channel
         self.tap_fd = self.config_fd = -1
         self.uuid = str(uuid.uuid4())
         self.profile_created = False
@@ -115,9 +118,7 @@ class StaSession:
         self.started = False
         self.good = self.bad = 0
 
-    def setup(self):
-        if Path('/sys/class/net', NAME).exists():
-            raise RuntimeError(f'{NAME} already exists; refusing to take it over')
+    def inspect_current(self):
         self.original = pci_interface(self.bdf)
         self.original_uuid = nm('-g', 'GENERAL.CON-UUID', 'device', 'show', self.original)
         if not re.fullmatch(r'[0-9a-fA-F-]{36}', self.original_uuid):
@@ -137,10 +138,17 @@ class StaSession:
             raise RuntimeError('unsupported band/channel or security (need WPA2 on 2.4/5 GHz)')
         if self.channel > 14 and (not re.fullmatch(r'[A-Z]{2}', self.country) or self.country == 'ZZ'):
             raise RuntimeError('5 GHz station requires --reg-country matching the physical operating country')
+        inspect_kernel(self.original, self.country, [self.channel, self.awdl_channel])
         self.mac = Path('/sys/class/net', self.original, 'address').read_text().strip()
         previous_gateway, metric = gateway(self.original)
         if not reachable(self.original, previous_gateway):
             raise RuntimeError('original Wi-Fi gateway does not answer the continuity check; no takeover')
+        return bssid, ssid, metric
+
+    def setup(self):
+        if Path('/sys/class/net', NAME).exists():
+            raise RuntimeError(f'{NAME} already exists; refusing to take it over')
+        bssid, ssid, metric = self.inspect_current()
         # The saved secret stays on this computer and is never printed, put
         # in argv/env, or written to disk. Prompt without echo if unavailable.
         password = nm('--show-secrets', '--escape', 'no', '-g', '802-11-wireless-security.psk',
@@ -237,19 +245,30 @@ class StaSession:
             driver = Path('/sys/bus/pci/devices', self.bdf, 'driver')
             if not driver.is_symlink() or driver.resolve().name != 'iwlwifi':
                 raise RuntimeError('iwlwifi not restored; do not force NetworkManager activation')
-            # The old profile was never edited. Re-activate it if the normal
-            # driver has not already reconnected to it.
-            for _ in range(20):
-                try:
-                    iface = pci_interface(self.bdf)
-                    break
-                except RuntimeError:
-                    time.sleep(0.25)
-            else:
-                raise RuntimeError('original Wi-Fi interface did not return')
-            if nm('-g', 'GENERAL.CON-UUID', 'device', 'show', iface) != self.original_uuid:
-                nm('--wait', '15', 'connection', 'up', 'uuid', self.original_uuid,
-                   'ifname', iface, timeout=18)
-            print('P4 original NetworkManager Wi-Fi profile restored', flush=True)
+            # sysfs can be ready before NetworkManager; resolve by BDF again
+            # on each retry and verify the original profile and gateway.
+            iface = restore_wifi(self.bdf, self.original_uuid, pci_interface,
+                                 nm, gateway, reachable)
+            print(f'P4 original NetworkManager Wi-Fi profile and gateway restored via {iface}', flush=True)
         if failure:
             raise failure
+
+
+if __name__ == '__main__':
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(description='Read-only concurrent Wi-Fi preflight (no PCI takeover)')
+    parser.add_argument('--check', action='store_true', required=True)
+    parser.add_argument('--bdf', required=True)
+    parser.add_argument('--reg-country', default='')
+    parser.add_argument('--channel', type=int, choices=(6, 44, 149), default=6)
+    args = parser.parse_args()
+    if not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]', args.bdf):
+        parser.error('invalid PCI BDF')
+    try:
+        sta = StaSession(args.bdf, args.reg_country, args.channel)
+        sta.inspect_current()
+        print(f'P4 read-only preflight PASS: {sta.original}, AP channel={sta.channel}; Wi-Fi unchanged')
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f'P4 preflight refused: {exc}', file=sys.stderr)
+        sys.exit(1)

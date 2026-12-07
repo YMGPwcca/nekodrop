@@ -107,7 +107,7 @@ def main():
     owl_rc = radio_rc = 1
     ping_rc = None
     cleanup_ok = True
-    station = StaSession(args.bdf, args.reg_country) if args.keep_wifi else None
+    station = StaSession(args.bdf, args.reg_country, args.channel) if args.keep_wifi else None
     station_ok = False
     try:
         ble_cmd = [sys.executable, "-I", "-B", str(root / "linux/awdl_ble.py"),

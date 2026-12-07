@@ -23,7 +23,7 @@
 #include <string_view>
 
 // Experimental fixed-channel action exchange, or explicit bounded IPv6 data probe.
-// No public socket, regulatory override or infrastructure association.
+// No public socket or regulatory override; station association is opt-in.
 bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
   namespace link = neko::awdl_link;
   const char *mode=std::getenv("NEKO_AWDL_DATA");
@@ -99,12 +99,17 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     return healthy() && _lar_enabled && !_current_mcc.empty() &&
            gp!=UINT32_MAX && (gp&IWX_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
   };
+  const bool needs_country=ch!=6 || (concurrent && sta_cfg.channel>14);
+  const auto active_nonradar=[&](uint8_t channel) {
+    const auto flags=channel_flags(channel);
+    return neko_channel_active(flags) && !(flags&IWX_NVM_CHANNEL_RADAR);
+  };
   auto station_channel_ok=[&] {
-    return !concurrent || (neko_channel_active(channel_flags(sta_cfg.channel)) &&
+    return !concurrent || (active_nonradar(sta_cfg.channel) &&
            (sta_cfg.channel<=14 || current_country()==expected_country));
   };
   auto radio_ok=[&] {
-    return hardware_ok() && neko_channel_active(channel_flags(ch)) &&
+    return hardware_ok() && active_nonradar(ch) &&
            (ch==6 || current_country()==expected_country) && station_channel_ok();
   };
   if (!hardware_ok() || _tx_stats.submitted || !neko_channel_valid(channel_flags(ch))) {
@@ -113,16 +118,32 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
   if (concurrent && !neko_channel_valid(channel_flags(sta_cfg.channel))) {
     error="station channel invalid in firmware";return false;
   }
-  if ((!neko_channel_active(channel_flags(ch)) && ch!=6) ||
+  if (concurrent && needs_country && current_country()!=expected_country) {
+    // A request for the operator's real country, checked against the host
+    // PHY by the launcher before PCI takeover. Use the MCC API only, not a
+    // fabricated BIOS/ME/Wi-Fi source. Honor the actual firmware reply.
+    std::string got;
+    _log("P4 requesting declared country through firmware MCC API: "+std::string(expected_country));
+    if (!nic_lock()) {error="MCC request lock failed";return false;}
+    const int err=update_mcc(std::string(expected_country),IWX_MCC_SOURCE_MCC_API,&got);
+    nic_unlock();
+    if (err) {error="firmware MCC API request failed";return false;}
+    if (got!=expected_country)
+      _log("P4 MCC API did not establish declared country; try passive scan, still no TX");
+  }
+  if ((!active_nonradar(ch) && ch!=6) ||
       (concurrent && !station_channel_ok())) {
-    // Request only a passive firmware scan. Accept only the firmware's own
-    // regulatory notices; never request a country or promote passive flags.
+    // Listen passively on the requested channels only in concurrent mode;
+    // do not search unrelated bands for a more permissive country.
     std::vector<uint8_t> scan;
-    for (uint8_t c : {uint8_t(1),uint8_t(6),uint8_t(11),uint8_t(36),uint8_t(40),
-                      uint8_t(44),uint8_t(48),uint8_t(149),uint8_t(153),uint8_t(157),uint8_t(161)})
-      if (neko_channel_valid(channel_flags(c))) scan.push_back(c);
-    if (concurrent && std::find(scan.begin(),scan.end(),sta_cfg.channel)==scan.end())
-      scan.push_back(sta_cfg.channel);
+    if (concurrent) {
+      if (neko_channel_valid(channel_flags(sta_cfg.channel))) scan.push_back(sta_cfg.channel);
+      if (ch!=sta_cfg.channel && neko_channel_valid(channel_flags(ch))) scan.push_back(ch);
+    } else {
+      for (uint8_t c : {uint8_t(1),uint8_t(6),uint8_t(11),uint8_t(36),uint8_t(40),
+                        uint8_t(44),uint8_t(48),uint8_t(149),uint8_t(153),uint8_t(157),uint8_t(161)})
+        if (neko_channel_valid(channel_flags(c))) scan.push_back(c);
+    }
     _log("AWDL/STA regulatory preflight: requesting firmware passive scan");
     if (scan.empty() || !umac_scan(scan.data(),scan.size(),nullptr,0,hw_address().data())) {
       error="passive regulatory scan could not start; no AWDL TX";return false;
@@ -142,8 +163,9 @@ bool IwxDevice::linux_awdl_link(int fd, std::string &error) {
     _log("P3c3 regulatory scan result: domain="+current_country()+
          " channel="+std::to_string(ch)+" flags="+std::to_string(channel_flags(ch)));
   }
-  if((ch!=6 || (concurrent && sta_cfg.channel>14)) && current_country()!=expected_country) {
-    error="firmware regulatory domain does not match the declared operating country; no AWDL TX";return false;
+  if(needs_country && current_country()!=expected_country) {
+    error="firmware country="+current_country()+", declared="+std::string(expected_country)+
+          "; no AWDL/STA TX. Correct the actual AP region or use 2.4 GHz";return false;
   }
   if (!radio_ok()) {
     error="requested AWDL or STA channel remains passive or unavailable; no TX";return false;

@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0-only
+from sta_guard import effective_country, check_regulatory, check_channels, restore_wifi
+
+REG = '''global
+country 00: DFS-UNSET
+    (2402 - 2472 @ 40), (N/A, 20), (N/A)
+phy#0 (self-managed)
+country US: DFS-FCC
+phy#1 (self-managed)
+country VN: DFS-UNSET
+'''
+INFO = '''Band 1:
+    Frequencies:
+        * 2437 MHz [6] (20.0 dBm)
+        * 2442 MHz [7] (disabled)
+Band 2:
+    Frequencies:
+        * 5745 MHz [149] (22.0 dBm)
+        * 5220 MHz [44] (20.0 dBm) (no IR)
+        * 5260 MHz [52] (20.0 dBm) (radar detection)
+        * 5765 MHz [153] (20.0 dBm) (no 20MHz)
+Band 4:
+    Frequencies:
+        * 6695 MHz [149] (disabled)
+'''
+
+def rejects(fn):
+    try:
+        fn()
+    except RuntimeError:
+        return
+    raise AssertionError('expected refusal')
+
+assert effective_country(REG, 'phy0') == 'US'
+assert effective_country(REG, 'phy1') == 'VN'
+assert effective_country(REG, 'phy7') == '00'
+assert effective_country('global\ncountry VN: DFS-UNSET\n', 'phy0') == 'VN'
+assert check_regulatory(REG, INFO, 'phy1', 'VN', [6, 149]) == 'VN'
+assert check_regulatory(REG, INFO, 'phy0', 'VN', [6]) == 'US'
+rejects(lambda: check_regulatory(REG, INFO, 'phy0', 'VN', [6, 149]))
+rejects(lambda: check_regulatory(REG, INFO, 'phy1', '', [149]))
+for ch in (7, 44, 52, 153, 161):
+    rejects(lambda ch=ch: check_channels(INFO, [ch]))
+rejects(lambda: check_channels(INFO + '\n * 5745 MHz [149] (20.0 dBm)\n', [149]))
+rejects(lambda: check_channels(' * 5745 MHz [149]\n', [149]))
+
+# Simulate PCI interface appearing before NM, then being renamed and a
+# disconnected profile being activated. Verify gateway, not just binding.
+now = [0.0]
+calls = []
+interfaces = iter(['wlan15', 'wlan16', 'wlan16'])
+def iface(_):
+    return next(interfaces)
+def nm(*args, **kw):
+    calls.append(args)
+    if len(calls) == 1:
+        raise RuntimeError('NM not ready')
+    if len(calls) == 2:
+        return '--'
+    if args[0] == '--wait':
+        return ''
+    return 'original-uuid'
+def sleep(n):
+    now[0] += n
+assert restore_wifi('0000:c0:00.0', 'original-uuid', iface, nm,
+                    lambda _: ('192.168.1.1', 600), lambda *_: True,
+                    clock=lambda: now[0], sleep=sleep) == 'wlan16'
+assert any(c[0] == '--wait' and c[-1] == 'wlan16' for c in calls)
+rejects(lambda: restore_wifi('bdf', 'uuid', lambda _: 'wlan0',
+                            lambda *a, **kw: 'uuid', lambda _: ('192.168.1.1', 600),
+                            lambda *_: False, timeout=2, clock=lambda: now[0], sleep=sleep))
+print('Kernel regulatory preflight and NetworkManager recovery fixtures PASS')

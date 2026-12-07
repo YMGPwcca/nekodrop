@@ -843,3 +843,44 @@ No full hardware/NetworkManager
 integration test was possible in the container. The Linux TAP descriptor
 fixture passed GCC Release and ASan/UBSan; the WPA2 PMK/profile fixture
 passed locally. Expect 17 Linux tests and existing 12 OWL tests.
+
+### P4a: country preflight and NetworkManager recovery
+
+190d805 built with all 17 tests passing on the operator's AX210 host.
+The existing Wi-Fi was on channel 149. After PCI takeover the firmware
+started in world domain and a passive scan learned US, not the declared
+VN. The program correctly refused further radio TX; no station join
+was attempted. Recovery FLR and iwlwifi binding succeeded, but NM
+had not yet recognized the re-created interface.
+
+Check before taking the device away from Linux (requires host iw):
+
+    python3 linux/sta_session.py --check --bdf 0000:c0:00.0 --reg-country VN --channel 6
+
+This reads the associated AP, the actual PHY regulatory domain and
+20 MHz channel flags, and verifies the existing DHCP gateway. It
+does not change the driver, connection, saved password or radio settings.
+The concurrent launcher runs the same preflight automatically. For
+5 GHz, the PHY domain must match the declared physical operating
+country; disabled, no-IR and radar channels are refused. If the kernel
+already reports a mismatched country, stop before unbinding.
+If it reports VN but the new firmware forgets the country, request
+VN via the normal MCC API once (no fabricated source or override),
+then if necessary passively scan just the requested STA/AWDL channels.
+Both country agreement and firmware VALID/ACTIVE still required for
+5 GHz; radar channels are not supported. If the firmware still
+reports US, correct the actual AP region or use an existing 2.4 GHz
+connection. Do not declare a false country. No AP settings are changed.
+
+On rollback wait for both the PCI netdev and NM, handle interface
+renames, reactivate the original UUID when needed and confirm gateway
+reachability before reporting restoration. The retry window is bounded
+but individual subprocess timeouts can extend it briefly.
+
+The new regulatory parser and delayed NM recovery fixtures, original
+WPA2 PMK fixture, CLI help and Python syntax checks passed locally.
+Expect 18 Linux tests after rebuilding. Actual iw output, MCC API
+response, STA association and gateway continuity remain unverified
+on hardware. The container cannot clone the repository and has no
+target NIC. A successful preflight is not a guarantee of successful
+post-reset firmware authorization or an interruption-free transition.
