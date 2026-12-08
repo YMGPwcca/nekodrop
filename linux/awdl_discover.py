@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from awdl_mdns import GROUP, SERVICE, read_name, airdrop_ptr_count, query
 
 NAME = 'NekoDrop-Linux'
-PORT = 8771
+PORT = 8770  # Conventional AirDrop port, including Owly DISC-5 fallback.
 MAX_BODY = 65536
 DURATION = 17
 MAX_ANNOUNCEMENTS = 24
@@ -219,7 +219,7 @@ def run(source, engine, duration=DURATION):
                         print(f'P3c3 DNS-SD progress t={int(now-start)}s: browse={browse_queries} '
                               f'local-queries={local_queries} remote-PTR={remote_ptr}', flush=True)
                         next_report += 10
-                    if now >= next_browse and browse_queries < 5:
+                    if now >= next_browse and browse_queries < max(5, (duration + 9) // 10):
                         send(query(), group)
                         browse_queries += 1
                         next_browse = now + 10
@@ -332,7 +332,7 @@ def main():
     p.add_argument('source', nargs='?', type=ipaddress.IPv6Address)
     p.add_argument('--self-test', action='store_true')
     p.add_argument('--engine-dir', required=True)
-    p.add_argument('--duration', type=int, choices=(17, 50), default=DURATION)
+    p.add_argument('--duration', type=int, choices=(17, 50, 70), default=DURATION)
     a = p.parse_args()
     engine = load_engine(a.engine_dir)
     if a.self_test:

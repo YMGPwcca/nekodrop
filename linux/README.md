@@ -1516,3 +1516,59 @@ raw firmware configuration commands, livepatch/reload modules,
 or disconnect the STA. An offline driver prototype can be reviewed
 without installation; activating it would require separately
 authorized downtime. No driver change is included in this milestone.
+
+### P5b: validate the selected peer's IPv6 data path
+
+On the next day's unchanged infrastructure association (STA primary
+149, phy0/wlan0), P5a recorded 398 selected Samsung AWDL action
+frames at the Intel transport tracepoint and 397 at the monitor,
+823 total AWDL actions, 3 valid peers, zero data and 43 sampled
+STA checks. A nearby Apple device and Samsung were used as the
+discovery positive control. This proves that the unmodified
+AX210/iwlwifi RX path can deliver these frames; a driver patch
+is not currently justified. This is not a confirmed file transfer
+or proof of NekoDrop RF TX. The following discovery trial got 739
+raw AWDL actions on 149, 5 valid peers and 66 STA checks but no
+selected target, no data, no mDNS receive and no HTTPS. Peers
+appeared late (around 40 seconds); target rotation or activation
+state was not revalidated.
+
+Keep the existing STA, driver and regulatory settings unchanged.
+P5b makes three bounded changes:
+- Use conventional HTTPS port 8770 for the ephemeral listener and
+  its DNS-SD SRV record. The pinned WinAWDL helper default was
+  8771, which is valid with resolved SRV but incompatible with
+  Owly SPEC DISC-5's optional direct port-8770 fallback. This is
+  a compatibility improvement, not evidence of the RF root cause.
+- Keep the discovery-only listener running 70 seconds and the
+  radio trial 90 seconds, rather than 50 and 70; increase the
+  bounded browse count accordingly. The BLE sender wake beacon
+  remains opt-in and 55 seconds maximum.
+- Explicit --probe-peer requires --discover, the operator's own
+  target MAC, and the system ping binary. When that exact peer
+  appears in the engine's live peer table, run one bounded
+  3-request ICMPv6 ping to its derived link-local address, bound
+  to awdl0 in the existing private namespace. Never probe other
+  peers. Report echo outcome separately from /Discover; no reply
+  can also mean ICMP policy. If the selected peer never appears,
+  report NOT ATTEMPTED instead of treating silence as a data
+  path failure. The child is included in existing cleanup.
+
+Run the normal-user Rust build and discovery self-test:
+
+    bash linux/prepare-kernel-owly.sh
+    python3 -B linux/awdl_discover.py --engine-dir "$PWD/build-linux-p0/winawdl-src/airdrop" --self-test
+
+With Samsung in an active Apple-compatible Send session, obtain
+its current mosey0 MAC just before launch; keep the session
+active, and revalidate MAC after the run. In bash:
+
+    sudo -v
+    peer_mac=$(adb shell -n 'su -c "cat /sys/class/net/mosey0/address"' | tr -d '\r\n')
+    sudo ./build-linux-p0/owly-kernel-target/release/examples/neko_kernel_coex 0000:c0:00.0 "$peer_mac" --discover "$PWD" --ble-beacon --strict-rx-channel --awdl-channel 149 --probe-peer
+
+A successful targeted echo would demonstrate bidirectional IPv6
+data, independently of mDNS and HTTPS; an echo failure alone
+cannot establish firmware/RF failure. File acceptance remains
+disabled. Actual Rust build, Python loopback and hardware trial
+are pending local validation.

@@ -25,7 +25,8 @@ const MON: &str = "nekomon0";
 const TAP: &str = "nekoawdl0";
 const DEFAULT_AWDL_CHANNEL: Channel = Channel(6);
 const DURATION: Duration = Duration::from_secs(45);
-const DISCOVERY_DURATION: Duration = Duration::from_secs(70);
+const DISCOVERY_DURATION: Duration = Duration::from_secs(90);
+const PING: &str = "/usr/bin/ping";
 const NS_TAP: &str = "awdl0";
 const IP: &str = "/usr/bin/ip";
 const SETPRIV: &str = "/usr/bin/setpriv";
@@ -197,7 +198,7 @@ impl Discovery {
     fn start(&self, ns: &str, source: Ipv6Addr) -> io::Result<Child> {
         self.command(Some(ns), "awdl_discover.py").arg(source.to_string())
             .arg("--engine-dir").arg(self.root.join("build-linux-p0/winawdl-src/airdrop"))
-            .args(["--duration", "50"]).spawn()
+            .args(["--duration", "70"]).spawn()
     }
 }
 
@@ -256,6 +257,7 @@ struct Trial {
     namespace: Option<Namespace>,
     discovery: Option<Child>,
     beacon: Option<Child>,
+    peer_probe: Option<Child>,
 }
 impl Trial {
     fn add(&mut self, phy: &str, name: &'static str, kind: Kind) -> io::Result<()> {
@@ -304,7 +306,7 @@ impl Trial {
 
     fn cleanup(&mut self) -> io::Result<()> {
         let mut failed = false;
-        for child in [&mut self.discovery, &mut self.beacon] {
+        for child in [&mut self.discovery, &mut self.beacon, &mut self.peer_probe] {
             if let Some(mut child) = child.take() {
                 if let Err(e) = stop_child(&mut child) {
                     eprintln!("temporary helper cleanup failed: {e}");
@@ -432,7 +434,7 @@ fn check_radio_nm(trial: &Trial, sta: &Sta, name: &str) -> io::Result<()> {
     }
 }
 
-fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, awdl_channel: Channel, strict_rx_channel: bool, signals: &SignalFd, trial: &mut Trial) -> Result<Option<ExitStatus>, Box<dyn std::error::Error>> {
+fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, awdl_channel: Channel, strict_rx_channel: bool, probe_peer: bool, signals: &SignalFd, trial: &mut Trial) -> Result<Option<ExitStatus>, Box<dyn std::error::Error>> {
     let freq = channel_freq(awdl_channel)?;
     sta.validate_awdl_channel(awdl_channel)?;
     if [GO, MON, TAP, "awdl0", "owlygo0", "owlymon0"].iter().any(|n| System.exists(n)) {
@@ -505,6 +507,8 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, awdl_c
     let mut checks = 0;
     let mut peak = 0;
     let mut target_seen = false;
+    let mut peer_probe_started = false;
+    let mut peer_probe_status = None;
     while start.elapsed() < duration {
         if signals.read_signal()?.is_some() { return Err(err("interrupted").into()); }
         if failed.borrow().is_some() || failed.has_changed().is_err() || !System.exists(MON) ||
@@ -529,10 +533,36 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, awdl_c
             }
         }
         checks += 1;
-        {
+        let live_target = {
             let peers = rx.borrow();
             peak = peak.max(peers.len());
-            target_seen |= target.is_some_and(|m| peers.iter().any(|p| p.mac == m));
+            target.filter(|m| peers.iter().any(|p| p.mac == *m))
+        };
+        target_seen |= live_target.is_some();
+        // No traffic to arbitrary peers: only an explicitly selected live
+        // unicast address, one bounded echo probe, inside our private namespace.
+        // Do not hold the watch borrow while spawning a process.
+        if probe_peer && !peer_probe_started {
+            if let Some(peer) = live_target.filter(|m| *m != mac) {
+                let ns = trial.namespace.as_ref().ok_or_else(|| err("missing probe namespace"))?;
+                ns.check()?;
+                let dst = peer.link_local().to_string();
+                let mut cmd = Command::new(IP);
+                cmd.args(["netns", "exec", &ns.name, PING, "-6", "-n", "-I", NS_TAP,
+                          "-c", "3", "-W", "1", "-w", "6", &dst]);
+                cmd.env_clear().env("PATH", "/usr/bin:/bin").env("LANG", "C");
+                reset_child_signals(&mut cmd);
+                println!("P5b selected peer live: starting three bounded IPv6 echo requests in private namespace");
+                trial.peer_probe = Some(cmd.spawn()?);
+                peer_probe_started = true;
+            }
+        }
+        if let Some(child) = trial.peer_probe.as_mut() {
+            if let Some(status) = child.try_wait()? {
+                peer_probe_status = Some(status);
+                trial.peer_probe = None;
+                println!("P5b selected-peer IPv6 echo result: {status}");
+            }
         }
         if checks == 1 || checks % 5 == 0 {
             println!("P4 kernel continuity: checks={checks} peak-valid-peers={peak} own-target-seen={}",
@@ -551,13 +581,28 @@ fn run(sta: &Sta, target: Option<MacAddr>, discovery: Option<&Discovery>, awdl_c
     if let Some(child) = trial.discovery.as_mut() {
         discovery_status = child.try_wait()?;
     }
+    if probe_peer {
+        if let Some(child) = trial.peer_probe.as_mut() {
+            peer_probe_status = child.try_wait()?;
+        }
+        let outcome = if !peer_probe_started {
+            "NOT ATTEMPTED (selected peer never appeared)"
+        } else if peer_probe_status.is_some_and(|s| s.success()) {
+            "PASS (ping received a reply)"
+        } else if peer_probe_status.is_some() {
+            "NO REPLY OR PING ERROR (not proof of failed RF)"
+        } else {
+            "INCOMPLETE (trial ended before ping completed)"
+        };
+        println!("P5b selected-peer IPv6 echo final: {outcome}");
+    }
     Ok(discovery_status)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 || !nix::unistd::Uid::effective().is_root() {
-        return Err(err("usage (sudo): neko_kernel_coex PCI_BDF [OWN_AWDL_MAC] [--discover REPO_ROOT] [--ble-beacon] [--strict-rx-channel] [--awdl-channel 6|44|149] OR PCI_BDF --list-awdl-channels").into());
+        return Err(err("usage (sudo): neko_kernel_coex PCI_BDF [OWN_AWDL_MAC] [--discover REPO_ROOT] [--ble-beacon] [--strict-rx-channel] [--probe-peer] [--awdl-channel 6|44|149] OR PCI_BDF --list-awdl-channels").into());
     }
     let mut target = None;
     let mut root = None;
@@ -565,12 +610,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut strict_rx_channel = false;
     let mut awdl_channel = None;
     let mut list_channels = false;
+    let mut probe_peer = false;
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--discover" if root.is_none() => root = Some(rest.next().ok_or_else(|| err("--discover requires repository root"))?),
             "--ble-beacon" if !ble => ble = true,
             "--strict-rx-channel" if !strict_rx_channel => strict_rx_channel = true,
+            "--probe-peer" if !probe_peer => probe_peer = true,
             "--awdl-channel" if awdl_channel.is_none() => {
                 awdl_channel = Some(parse_awdl_channel(rest.next()
                     .ok_or_else(|| err("--awdl-channel requires 6, 44 or 149"))?)?);
@@ -584,12 +631,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(err("unexpected or duplicate option").into()),
         }
     }
-    if list_channels && (target.is_some() || root.is_some() || ble || strict_rx_channel || awdl_channel.is_some()) {
+    if list_channels && (target.is_some() || root.is_some() || ble || strict_rx_channel || probe_peer || awdl_channel.is_some()) {
         return Err(err("--list-awdl-channels must be used alone after PCI_BDF").into());
     }
     let awdl_channel = awdl_channel.unwrap_or(DEFAULT_AWDL_CHANNEL);
     if (ble || strict_rx_channel) && root.is_none() {
         return Err(err("--ble-beacon and --strict-rx-channel require --discover").into());
+    }
+    if probe_peer && (root.is_none() || target.is_none() || !Path::new(PING).is_file()) {
+        return Err(err("--probe-peer requires --discover, an explicit own peer MAC, and /usr/bin/ping").into());
     }
     let discovery = root.map(|r| Discovery::new(r, ble)).transpose()?;
     if let Some(options) = discovery.as_ref() { options.preflight()?; }
@@ -609,8 +659,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     sta.report_awdl_channels()?;
     sta.validate_awdl_channel(awdl_channel)?;
     println!("P4 kernel preflight PASS: {}, {}, STA {} MHz; requested AWDL CH {}; no VFIO or driver handoff", sta.name, sta.phy, sta.freq, awdl_channel.0);
-    let mut trial = Trial { owned: Vec::new(), node: None, namespace: None, discovery: None, beacon: None };
-    let result = run(&sta, target, discovery.as_ref(), awdl_channel, strict_rx_channel, &signals, &mut trial);
+    let mut trial = Trial { owned: Vec::new(), node: None, namespace: None, discovery: None, beacon: None, peer_probe: None };
+    let result = run(&sta, target, discovery.as_ref(), awdl_channel, strict_rx_channel, probe_peer, &signals, &mut trial);
     let cleanup = trial.cleanup();
     let after = sta.check();
     if let Err(e) = &cleanup { eprintln!("{e}"); }
